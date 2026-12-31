@@ -1,0 +1,2 @@
+Put your internal CA certificate here (PEM format, name ending in .crt) before
+building, and the CD will trust a GLPI server that uses it.

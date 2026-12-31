@@ -1,0 +1,1454 @@
+#!/usr/bin/env python3
+"""snmp2glpi - scan a network device over SNMP and add it to GLPI.
+
+Asks for the device's address, reads it over SNMP (read-only), looks up the
+model's socket types in the public NetBox device type library, then creates or
+updates the network device in GLPI through its legacy REST API.
+
+Needs Python 3.11.5+ and:  pip install pysnmp cryptography
+Run with --dry-run to scan and look at the result without contacting GLPI.
+Passwords and community strings are kept in memory and never written anywhere.
+"""
+import argparse
+import asyncio
+import base64
+import datetime
+import difflib
+import getpass
+import gzip
+import hashlib
+import html
+import ipaddress
+import json
+import os
+import re
+import shutil
+import socket
+import ssl
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+
+# ---------------------------------------------------------------- helpers
+
+
+def heading(text):
+    print(f"\n\033[1m== {text} ==\033[0m")
+
+
+def warn(text):
+    print(f"\033[33m ! {text}\033[0m")
+
+
+def ask(prompt, default=""):
+    v = input(f"{prompt}{f' [{default}]' if default else ''}: ").strip()
+    return v or default
+
+
+def choose(title, options, default=0):
+    print(f"\n{title}")
+    for i, o in enumerate(options, 1):
+        print(f"  {i}) {o}")
+    while True:
+        v = ask("Choice", str(default + 1))
+        if v.isdigit() and 1 <= int(v) <= len(options):
+            return int(v) - 1
+
+
+def clean(v):
+    v = v.decode("utf-8", "replace") if isinstance(v, bytes) else str(v or "")
+    return re.sub(r"[\x00-\x1f\x7f\s]+", " ", v).strip()
+
+
+def page(lines):
+    """Print, a screen at a time on a bare Linux console, which can't scroll back."""
+    if os.environ.get("TERM") != "linux" or not sys.stdin.isatty():
+        print("\n".join(lines))
+        return
+    size, used = shutil.get_terminal_size(), 2  # the heading is already there
+    for line in lines:
+        need = max(1, -(-len(line) // size.columns))
+        if used + need > size.lines - 2:
+            input("-- press Enter for more --")
+            used = 0
+        print(line)
+        used += need
+
+
+# ------------------------------------------------------------------- SNMP
+
+
+class SnmpError(Exception):
+    pass
+
+
+AUTH = {"SHA": "usmHMACSHAAuthProtocol", "SHA-256": "usmHMAC192SHA256AuthProtocol",
+        "SHA-512": "usmHMAC384SHA512AuthProtocol", "MD5": "usmHMACMD5AuthProtocol"}
+PRIV = {"AES-128": "usmAesCfb128Protocol", "AES-256": "usmAesCfb256Protocol",
+        "AES-256 (Blumenthal)": "usmAesBlumenthalCfb256Protocol", "DES": "usmDESPrivProtocol"}
+
+
+class Snmp:
+    """Small synchronous reader on top of pysnmp. Only GET requests are ever sent."""
+
+    def __init__(self, host, port, auth, v1=False):
+        self.host, self.port, self.auth, self.v1 = host, port, auth, v1
+        self.failed = []  # tables that stopped answering half way
+        self.loop = asyncio.new_event_loop()
+        self.engine, self.target = api.SnmpEngine(), None
+
+    def close(self):
+        self.engine.close_dispatcher()
+        self.loop.run_until_complete(asyncio.sleep(0))
+        self.loop.close()
+
+    async def _request(self, cmd, *head, oids):
+        if self.target is None:
+            # A name can have both kinds of address; management is nearly always on IPv4
+            info = sorted(socket.getaddrinfo(self.host, self.port, type=socket.SOCK_DGRAM),
+                          key=lambda i: i[0] != socket.AF_INET)
+            kind = api.Udp6TransportTarget if info[0][0] == socket.AF_INET6 \
+                else api.UdpTransportTarget
+            self.target = await kind.create(info[0][4][:2], timeout=3, retries=2)
+        err, status, _, binds = await cmd(
+            self.engine, self.auth, self.target, api.ContextData(), *head,
+            *[api.ObjectType(api.ObjectIdentity(o)) for o in oids], lookupMib=False)
+        if err:
+            raise SnmpError(str(err))
+        return int(status), [(str(o), v) for o, v in binds]
+
+    @staticmethod
+    def value(v):
+        """int, bytes or dotted string; None when the device has no such object."""
+        kind = type(v).__name__
+        if kind in ("NoSuchObject", "NoSuchInstance", "EndOfMibView", "Null"):
+            return None
+        if kind == "ObjectIdentifier":
+            return str(v)
+        return bytes(v) if hasattr(v, "asOctets") else int(v)
+
+    def get(self, *oids):
+        out = []
+        for o in oids:  # one at a time: SNMPv1 rejects a whole request for one bad OID
+            status, binds = self.loop.run_until_complete(self._request(api.get_cmd, oids=[o]))
+            out.append(self.value(binds[0][1]) if not status and binds else None)
+        return out
+
+    def walk(self, base):
+        """{index: value} for everything below an OID."""
+        try:
+            return self.loop.run_until_complete(self._walk(base))
+        except SnmpError as e:
+            self.failed.append(base)
+            warn(f"No complete answer for {base}: {e}")
+            return {}
+
+    async def _walk(self, base):
+        out, cur, last = {}, base, ()
+        while True:
+            if self.v1:
+                status, binds = await self._request(api.next_cmd, oids=[cur])
+            else:
+                status, binds = await self._request(api.bulk_cmd, 0, 25, oids=[cur])
+            if status or not binds:
+                return out
+            for oid, v in binds:
+                key = tuple(map(int, oid.split(".")))
+                v = self.value(v)
+                if v is None or not oid.startswith(base + ".") or key <= last:
+                    return out  # end of table, or a device that loops
+                out[oid[len(base) + 1:]] = v
+                cur, last = oid, key
+
+
+def ask_credentials():
+    version = choose("SNMP version", ["v2c (community string)", "v3 (user name)", "v1"])
+    if version != 1:
+        community = getpass.getpass("SNMP community (hidden) [public]: ") or "public"
+        return api.CommunityData(community, mpModel=0 if version == 2 else 1), version == 2
+    user = ask("SNMPv3 user name")
+    level = choose("Security level", ["Authentication and privacy", "Authentication only", "None"])
+    kw = {}
+    if level < 2:
+        names = list(AUTH)
+        kw["authProtocol"] = getattr(api, AUTH[names[choose("Authentication protocol", names)]])
+        kw["authKey"] = getpass.getpass("Authentication password: ")
+    if level < 1:
+        names = list(PRIV)
+        kw["privProtocol"] = getattr(api, PRIV[names[choose("Privacy protocol", names)]])
+        kw["privKey"] = getpass.getpass("Privacy password: ")
+    return api.UsmUserData(user, **kw), False
+
+
+# -------------------------------------------------------- reading the device
+
+ENT = "1.3.6.1.4.1."
+# enterprise number: (manufacturer shown in GLPI, folder in the device type library)
+VENDORS = {
+    9: ("Cisco", "Cisco"), 11: ("HPE", "HPE"), 47196: ("HPE Aruba", "HPE"),
+    14823: ("HPE Aruba", "HPE"), 25506: ("H3C", "HPE"), 43: ("3Com", "3Com"),
+    2636: ("Juniper", "Juniper"), 30065: ("Arista", "Arista"), 4526: ("Netgear", "Netgear"),
+    41112: ("Ubiquiti", "Ubiquiti"), 10002: ("Ubiquiti", "Ubiquiti"),
+    14988: ("MikroTik", "MikroTik"), 674: ("Dell", "Dell"), 6027: ("Dell", "Dell"),
+    171: ("D-Link", "D-Link"), 11863: ("TP-Link", "TP-Link"), 890: ("Zyxel", "Zyxel"),
+    1916: ("Extreme Networks", "Extreme Networks"), 1991: ("Ruckus", "Ruckus"),
+    1588: ("Brocade", "Brocade"), 25053: ("Ruckus", "Ruckus"), 2011: ("Huawei", "Huawei"),
+    12356: ("Fortinet", "Fortinet"), 25461: ("Palo Alto Networks", "Palo Alto Networks"),
+    207: ("Allied Telesis", "Allied Telesis"), 6486: ("Alcatel-Lucent", "Alcatel-Lucent"),
+    259: ("Edgecore", "Edgecore"), 4881: ("Ruijie", "Ruijie"), 52642: ("FS", "FS"),
+    3955: ("Linksys", "Linksys"), 8741: ("SonicWall", "SonicWall"), 8691: ("Moxa", "Moxa"),
+    33049: ("Mellanox", "Mellanox"), 45: ("Avaya", "Avaya"),
+}
+# Serial number objects for devices that leave the standard ENTITY-MIB empty
+SERIALS = ["9.3.6.3.0", "11.2.36.1.1.2.9.0", "2636.3.1.3.0", "14988.1.1.7.3.0",
+           "12356.100.1.1.1.0", "4526.10.1.1.1.4.0", "25461.2.1.2.1.3.0"]
+WIRED = {6, 7, 26, 62, 69, 117}
+WIFI, FIBRE_CHANNEL, LAG, LOOPBACK = 71, 56, 161, 24
+VIRTUAL_NAME = re.compile(r"(vlan|vl\d|lo\d|loopback|tun|null|cpu|po\d|port-?channel|ae\d|lag|bond"
+                          r"|br\d|bridge|switch\d|ifb|dummy|gre|erspan|sit\d|ip6|wg|eth\d+\.\d|veth|docker|virbr|irb|vme|bme|jsrv|pf[eh]-|stack)", re.I)
+JACKS = {2: "RJ45", 3: "RJ45", 4: "DB-9", 5: "BNC", 8: "SC fiber", 9: "MIC fiber",
+         10: "ST fiber", 11: "Telco", 12: "MT-RJ fiber", 13: "HSSDC", 14: "LC fiber"}
+MULTIMODE, SINGLEMODE = {25, 26, 36}, {23, 24, 35}  # IANA MAU types 1000BASE-SX/LX, 10GBASE-SR/LR
+CISCO_RESERVED = range(1002, 1006)
+
+
+def bits(mask, first):
+    """Numbers of the bits set in an SNMP bitmap (most significant bit first)."""
+    return {first + i * 8 + b for i, byte in enumerate(mask or b"") for b in range(8)
+            if byte & (0x80 >> b)}
+
+
+def by_int(table):
+    return {int(k): v for k, v in table.items() if k.isdigit()}
+
+
+def first_part(table):
+    """Tables with extra index parts, keyed by the first one (first row wins)."""
+    out = {}
+    for k, v in table.items():
+        out.setdefault(int(k.split(".")[0]), v)
+    return out
+
+
+def read_addresses(s):
+    """{ifIndex: [ip, ...]} without loopback and link-local addresses."""
+    found = {(ip, i) for ip, i in s.walk("1.3.6.1.2.1.4.20.1.2").items()}
+    for k, i in s.walk("1.3.6.1.2.1.4.34.1.3").items():
+        kind, size, *raw = map(int, k.split("."))
+        if (kind, size, len(raw)) in ((1, 4, 4), (2, 16, 16)):
+            found.add((str(ipaddress.ip_address(bytes(raw))), i))
+    out = {}
+    for ip, i in sorted(found):
+        try:
+            a = ipaddress.ip_address(ip)
+        except ValueError:
+            continue
+        if not (a.is_loopback or a.is_link_local or a.is_unspecified or a.is_multicast):
+            out.setdefault(i, []).append(ip)
+    return out
+
+
+def read_vlans(s, vendor):
+    """({vlan: name}, {ifIndex: {vlan: tagged}}, {ifIndex of trunks})"""
+    names, member, trunks = {}, {}, set()
+    # Standard Q-BRIDGE-MIB: VLAN -> bitmap of bridge ports, bridge port -> ifIndex
+    q = "1.3.6.1.2.1.17.7.1.4."
+    port_if = by_int(s.walk("1.3.6.1.2.1.17.1.4.1.2"))
+    tags = by_int(s.walk(ENT + "2636.3.40.1.5.1.5.1.5")) if vendor == 2636 else {}
+    names = {tags.get(v, v): clean(n) for v, n in by_int(s.walk(q + "3.1.1")).items()}
+
+    def ports(mask):
+        if vendor == 2636 and re.fullmatch(rb"[\d, ]+", mask):  # Junos sends "513,514"
+            return {int(p) for p in re.findall(rb"\d+", mask)}
+        return bits(mask, 1)
+
+    static = (s.walk(q + "3.1.2"), s.walk(q + "3.1.4"))
+    current = (s.walk(q + "2.1.4"), s.walk(q + "2.1.5"))
+    for egress, untagged in (static, current):
+        for k, mask in egress.items():
+            v = int(k.split(".")[-1])
+            v = tags.get(v, v)
+            if not 1 <= v <= 4094:
+                continue
+            names.setdefault(v, "")
+            bare = ports(untagged.get(k, b""))
+            for p in ports(mask):
+                member.setdefault(port_if.get(p, p), {}).setdefault(v, p not in bare)
+    for p, v in by_int(s.walk(q + "5.1.1")).items():  # port VLAN id
+        i = port_if.get(p, p)
+        if 1 <= v <= 4094 and not member.get(i):
+            member.setdefault(i, {})[v] = False
+    if vendor == 9:  # classic Cisco IOS / NX-OS use their own tables
+        vtp = {int(k.split(".")[-1]): clean(n)
+               for k, n in s.walk(ENT + "9.9.46.1.3.1.1.4").items()}
+        names.update({v: n for v, n in vtp.items() if v not in CISCO_RESERVED})
+        t = ENT + "9.9.46.1.6.1.1."
+        status, state = by_int(s.walk(t + "14")), by_int(s.walk(t + "13"))
+        trunks = {i for i in status if status[i] == 1 or state.get(i) in (1, 5)}
+        native = by_int(s.walk(t + "5")) if trunks else {}
+        allowed = [(by_int(s.walk(t + c)), base) for c, base in
+                   (("4", 0), ("17", 1024), ("18", 2048), ("19", 3072))] if trunks else []
+        for i in trunks:
+            on = set().union(*(bits(tbl.get(i), base) for tbl, base in allowed))
+            nat = native.get(i, 1)
+            member[i] = {v: v != nat for v in sorted(on & set(names))}
+        voice = by_int(s.walk(ENT + "9.9.68.1.5.1.1.1"))
+        for i, v in by_int(s.walk(ENT + "9.9.68.1.2.2.1.2")).items():
+            if i in trunks or not 1 <= v <= 4094:
+                continue
+            member[i] = {v: False}
+            if 1 <= voice.get(i, 0) <= 4094:
+                member[i].setdefault(voice[i], True)
+    for vlans in member.values():
+        for v in vlans:
+            names.setdefault(v, "")
+    return names, member, trunks
+
+
+def read_entities(s):
+    """Rows of the physical inventory table (chassis, modules, ...)."""
+    e, rows = "1.3.6.1.2.1.47.1.1.1.1.", {}
+    kinds = by_int(s.walk(e + "5"))
+    if not kinds:
+        return []
+    cols = {"descr": "2", "position": "6", "name": "7", "firmware": "9", "software": "10",
+            "serial": "11", "maker": "12", "model": "13"}
+    data = {c: by_int(s.walk(e + n)) for c, n in cols.items()}
+    for i, k in sorted(kinds.items()):
+        rows[i] = {"kind": k, **{c: (t.get(i) or 0) if c == "position" else clean(t.get(i))
+                                 for c, t in data.items()}}
+    return list(rows.values())
+
+
+def model_words(text):
+    """Words of a system description that could be a model or part number."""
+    return [w for w in re.findall(r"[A-Za-z0-9][A-Za-z0-9+/-]{3,}", text)
+            if re.search(r"\d", w) and re.search(r"[A-Za-z]", w)]
+
+
+HPE_PART = r"J[A-Z]?\d{3,4}[A-Z]|[RS]\d[A-Z]\d\d[A-Z]"
+
+
+def ubiquiti_model(descr):
+    """Model named in a UniFi or EdgeSwitch description, '' if it is another device or vague."""
+    text = re.sub(r"^(Ubiquiti UniFi|UBNT|AC5P) ", "", descr.split(",")[0]).strip()
+    m = re.match(r"Edge(?:Switch|Point Switch) (\w+)(?:-Port)?(?: (\d+W))?", text)
+    if m:
+        return "ES-" + "-".join(filter(None, m.groups()))
+    m = re.match(r"(US-?\d|USW[- ](?!GigaBit)|USP-|UDM|UCG|UXG|USG)", text)
+    return re.sub(r" (\d+\.|Managed|- ).*$", "", text) if m else ""
+
+
+def scan(s):
+    """Read everything over SNMP into one plain dictionary."""
+    descr, oid, contact, name, place = s.get(
+        *(f"1.3.6.1.2.1.1.{n}.0" for n in (1, 2, 4, 5, 6)))
+    descr, oid = clean(descr), clean(oid)
+    m = re.match(re.escape(ENT) + r"(\d+)", oid)
+    vendor = int(m[1]) if m else 0
+    print("   Hardware ...", flush=True)
+    ents = read_entities(s)
+    ubiquiti = ubiquiti_model(descr)
+    if vendor in (0, 4413, 8072, 27282) and (ubiquiti or any(
+            re.match(r"(UBNT|USW?-|ES-\d)", e["model"]) for e in ents)):
+        vendor = 41112  # UniFi switches often identify as their chip maker or as plain Linux
+    chassis = [e for e in ents if e["kind"] == 3] or [e for e in ents if e["kind"] == 11]
+    chassis = [e for e in chassis if e["model"] or e["serial"]] or chassis[:1]
+    # A stack: order the units by the number in their name, else by position
+    chassis.sort(key=lambda e: int((re.findall(r"\d+", e["name"]) or [e["position"]])[-1]))
+    maker = next((e["maker"] for e in chassis if e["maker"]), "")
+    maker, folder = VENDORS.get(vendor, (maker, maker))
+    serial = next((e["serial"] for e in chassis if e["serial"]), "")
+    if not serial:
+        serial = next((clean(v) for o in SERIALS if o.startswith(f"{vendor}.")
+                       for v in s.get(ENT + o) if v), "")
+    serial = re.sub(r"^System MAC: *", "", serial)  # small UniFi switches
+    words = model_words(descr)
+    if vendor == 2636:  # "Juniper Networks, Inc. ex3400-48p Ethernet Switch, kernel ..."
+        words = [w.upper() for w in words]
+    models = [e["model"] for e in chassis if e["model"] and not e["model"].startswith("UBNT-")]
+    board = {4526: "4526.10.1.1.1.3.0", 14988: "14988.1.1.7.9.0"}.get(vendor)
+    if not models and board:
+        models = [clean(v) for v in s.get(ENT + board) if v]
+    if not models and ubiquiti:
+        models = [ubiquiti]
+    # HPE/Aruba report only a part number (J9776A) as the model
+    label = models[0] if models else (words[0] if words else "")
+    if vendor in (11, 47196):
+        label = next((w for w in (label, *words) if re.fullmatch(HPE_PART, w)), label)
+    if re.fullmatch(HPE_PART, label):
+        more = [w for w in words if w != label and "-" in w]
+        label = f"{label} {more[0]}" if more else label
+
+    print("   Interfaces ...", flush=True)
+    i2, ix = "1.3.6.1.2.1.2.2.1.", "1.3.6.1.2.1.31.1.1.1."
+    col = {k: by_int(s.walk(b + n)) for k, (b, n) in {
+        "descr": (i2, "2"), "type": (i2, "3"), "mtu": (i2, "4"), "speed": (i2, "5"),
+        "mac": (i2, "6"), "admin": (i2, "7"), "oper": (i2, "8"), "name": (ix, "1"),
+        "high": (ix, "15"), "connector": (ix, "17"), "alias": (ix, "18")}.items()}
+    if not col["type"]:
+        raise SnmpError("the device answered but listed no interfaces "
+                        "(the community or user may be restricted to part of the data)")
+    # Small UniFi switches list their real ports only in the extended table, and the
+    # internals of their Linux system in the normal one
+    extra = {i for i, n in col["name"].items() if i not in col["type"]
+             and re.match(rb"\w*ethernet", n, re.I)}
+    if extra:
+        col["type"] = {**{i: 1 if k == 6 else k for i, k in col["type"].items()},
+                       **dict.fromkeys(extra, 6)}
+    duplex = by_int(s.walk("1.3.6.1.2.1.10.7.2.1.19"))
+    jack = first_part(s.walk("1.3.6.1.2.1.26.2.2.1.2"))
+    mau = first_part(s.walk("1.3.6.1.2.1.26.2.1.1.3"))
+    attached = by_int(s.walk("1.2.840.10006.300.43.1.2.1.1.13"))
+    ips = read_addresses(s)
+    print("   VLANs ...", flush=True)
+    before = len(s.failed)
+    vlans, member, trunks = read_vlans(s, vendor)
+    honest = 1 in col["connector"].values()  # some devices answer "no connector" everywhere
+
+    ports = []
+    for i, kind in sorted(col["type"].items()):
+        pname = clean(col["name"].get(i)) or clean(col["descr"].get(i)) or f"port {i}"
+        pdescr = clean(col["descr"].get(i))
+        virtual = VIRTUAL_NAME.match(pname) or VIRTUAL_NAME.match(pdescr) \
+            or (honest and col["connector"].get(i) == 2)
+        if kind == LAG or (kind in (53, 54) and re.match(r"(trk|po|lag)\d", pname, re.I)):
+            role = "lag"
+        elif kind in WIRED and not virtual:
+            role = "ethernet"
+        elif kind == FIBRE_CHANNEL:
+            role = "fibrechannel"
+        elif kind == WIFI:
+            role = "wifi"
+        elif ips.get(i):
+            role = "loopback" if kind == LOOPBACK else "virtual"
+        else:
+            continue
+        if role == "virtual" and pname.isdigit():
+            pname = f"Vlan{pname}"
+        mac = col["mac"].get(i) or b""
+        mbit = col["high"].get(i) or (col["speed"].get(i) or 0) // 1_000_000
+        mt = int(str(mau.get(i, "0")).split(".")[-1])
+        ports.append({
+            "index": i, "role": role, "name": pname, "descr": pdescr,
+            "alias": clean(col["alias"].get(i)), "mtu": min(col["mtu"].get(i) or 0, 2**31 - 1),
+            "mbit": mbit, "admin": col["admin"].get(i, 0), "oper": col["oper"].get(i, 0),
+            "mac": mac.hex(":") if len(mac) == 6 and any(mac) else "",
+            "duplex": duplex.get(i, 0), "ips": ips.get(i, []),
+            "vlans": member.get(i, {}), "lag": attached.get(i, 0),
+            "trunk": i in trunks or (vendor != 9 or i not in member)
+            and any(member.get(i, {}).values()),
+            "media": "SX" if mt in MULTIMODE else "LX" if mt in SINGLEMODE else "",
+            "socket": JACKS.get(jack.get(i), "") if role != "wifi" else "",
+            "source": "reported by the device" if jack.get(i) in JACKS else ""})
+    # Some stacks list every port that eight units could have: drop units that aren't there
+    ports = [p for p in ports if p["role"] != "lag" or p["oper"] == 1 or p["mbit"]
+             or p["ips"] or p["index"] in attached.values()]  # empty placeholders
+    unit = {p["index"]: m[1] for p in ports
+            if (m := re.match(r"\D*(\d+)/\d+/\d+$", p["name"]))}
+    real = {unit.get(p["index"]) for p in ports if p["oper"] != 6} | {None}
+    ports = [p for p in ports if unit.get(p["index"]) in real]
+    software = next((e["software"] or e["firmware"] for e in ents
+                     if e["software"] or e["firmware"]), "")
+    return {
+        "name": clean(name) or s.host, "descr": descr, "oid": oid, "vendor": vendor,
+        "manufacturer": maker, "folder": folder, "model": label, "serial": serial,
+        "software": software, "contact": clean(contact), "location": clean(place),
+        "bridge": bool(vlans or member), "units": chassis,
+        "ubiquiti_or_mikrotik": vendor in (41112, 10002, 14988),
+        "modules": sorted({e["model"] for e in ents if e["kind"] == 9 and e["model"]}),
+        "models": models, "words": words, "vlans": {v: n for v, n in sorted(vlans.items())},
+        "vlans_complete": len(s.failed) == before, "ports": ports, "reference": []}
+
+
+# ------------------------------------------------- socket types from the web
+
+TREES = "https://api.github.com/repos/netbox-community/devicetype-library/git/trees/"
+RAW = "https://raw.githubusercontent.com/netbox-community/devicetype-library/master/"
+LIBRARY_COPY = "/usr/local/share/snmp2glpi/library.json.gz"  # only on the boot CD
+FORMS = [  # library type ending -> socket name; first match wins
+    (r"-combo$", "RJ45/SFP+ combo"), (r"base-tx?1?$", "RJ45"), (r"-sfp$", "SFP"), (r"-sfpp$", "SFP+"), (r"-qsfpp$", "QSFP+"),
+    (r"-(sfp|qsfp)dd$", None), (r"-(sfp|qsfp|osfp)\d+", None),
+    (r"-(gbic|xfp|x2|xenpak|cfp2?|cfp4|cpak|cxp|osfp|dsfp)$", None),
+    (r"base-(sx|lx|fx|sr\d?|lr\d?|er\d?)$", "Fiber (fixed)"), (r"base-cx4$", "CX4"),
+    (r"^cisco-stackwise", "Cisco StackWise"), (r"^juniper-vcp$", "Juniper VCP"),
+    (r"^extreme-summitstack", "Extreme SummitStack"), (r"pon$", "SC fiber (PON)"),
+]
+
+
+def socket_name(kind):
+    """'10gbase-x-sfpp' -> 'SFP+'; '' for types that are not a socket."""
+    for pattern, name in FORMS:
+        if re.search(pattern, kind):
+            if name:
+                return name
+            form = kind.removesuffix("-rhs").rsplit("-", 1)[-1].upper()
+            return re.sub(r"DD$", "-DD", form)
+    return ""
+
+
+# The library lists each combo port of this switch twice, under names RouterOS doesn't use
+CORRECTIONS = {"CRS312-4C-Plus-8XG-RM.yaml": [
+    *[{"name": f"ether{n}", "type": "10gbase-t", "mgmt_only": ""} for n in range(1, 9)],
+    *[{"name": f"combo{n}", "type": "10gbase-combo", "mgmt_only": ""} for n in range(1, 5)],
+    {"name": "ether9", "type": "100base-tx", "mgmt_only": "true"}]}
+
+
+def nominal_mbit(kind):
+    m = re.match(r"([\d.]+)(g|t)?(base|fc)", kind)
+    return int(float(m[1]) * {None: 1, "g": 1000, "t": 1_000_000}[m[2]]) if m else 0
+
+
+def norm(text):
+    return re.sub(r"[^a-z0-9]", "", text.lower().replace("+", "p").replace("plus", "p"))
+
+
+def parse_type(text):
+    """The few fields needed from a library file, without a YAML dependency."""
+    def scalar(v):
+        v = v.strip()
+        if v[:1] in "'\"" and v[:1]:
+            return v[1:v.index(v[0], 1)] if v[0] in v[1:] else v[1:]
+        return re.sub(r"\s+#.*$", "", v)
+    out, section, item = {"model": "", "part_number": "", "interfaces": []}, "", None
+    for line in text.splitlines():
+        m = re.match(r"([\w-]+):(.*)$", line)
+        if m:
+            section, item = m[1], None
+            if section in ("model", "part_number"):
+                out[section] = scalar(m[2])
+            continue
+        if section != "interfaces":
+            continue
+        if re.match(r"\s*- ", line):
+            item = {"name": "", "type": "", "mgmt_only": ""}
+            out["interfaces"].append(item)
+            line = line.replace("- ", "  ", 1)
+        m = re.match(r"\s+(name|type|mgmt_only):\s*(.*)$", line)
+        if m and item is not None:
+            item[m[1]] = scalar(m[2])
+    return out
+
+
+def copied(model, part_number, ports):
+    return {"model": model, "part_number": part_number, "interfaces": [
+        {"name": n, "type": t, "mgmt_only": "true" if m else ""} for n, t, m in ports]}
+
+
+def make_copy(folder, target):
+    """Pack a clone of the library into the file that use_copy reads (for the boot CD)."""
+    files = {}
+    for section in ("device-types", "module-types"):
+        for vendor in {v for _, v in VENDORS.values()}:
+            path = os.path.join(folder, section, vendor)
+            for name in sorted(os.listdir(path)) if os.path.isdir(path) else []:
+                if not re.search(r"\.ya?ml$", name):
+                    continue
+                with open(os.path.join(path, name), encoding="utf-8") as f:
+                    d = parse_type(f.read())
+                files.setdefault(section, {}).setdefault(vendor, {})[name] = [
+                    d["model"], d["part_number"],
+                    [[i["name"], i["type"], int(i["mgmt_only"].lower() == "true")]
+                     for i in d["interfaces"]]]
+    with gzip.open(target, "wt", encoding="utf-8") as f:
+        json.dump({"date": datetime.date.today().isoformat(), "files": files}, f,
+                  separators=(",", ":"))
+
+
+class Library:
+    """NetBox community device type library (public domain), read from GitHub."""
+
+    def __init__(self):
+        self.cache, self.copy = {}, None
+
+    def use_copy(self, error):
+        """Switch to the copy that comes with the boot CD, or pass the error on."""
+        try:
+            with gzip.open(LIBRARY_COPY, "rt", encoding="utf-8") as f:
+                self.copy = json.load(f)
+        except OSError:
+            raise error from None
+        print(f"   No access to GitHub, so using the copy from {self.copy['date']}.")
+
+    def fetch(self, url):
+        if url not in self.cache:
+            req = urllib.request.Request(url, headers={"User-Agent": "snmp2glpi"})
+            with urllib.request.urlopen(req, timeout=20) as r:
+                self.cache[url] = r.read().decode("utf-8", "replace")
+        return self.cache[url]
+
+    def folder(self, *path):
+        """Entries {name: tree id} of a folder in the library."""
+        if not self.copy:
+            try:
+                return self.folder_online(*path)
+            except OSError as e:
+                self.use_copy(e)
+        part = self.copy["files"]
+        for p in path:
+            part = part.get(p, {})
+        return dict.fromkeys(part, "")
+
+    def folder_online(self, *path):
+        sha = "master"
+        for p in path:
+            entries = {e["path"].casefold(): e["sha"]
+                       for e in json.loads(self.fetch(TREES + sha))["tree"]}
+            sha = entries.get(p.casefold())
+            if not sha:
+                return {}
+        return {e["path"]: e["sha"] for e in json.loads(self.fetch(TREES + sha))["tree"]}
+
+    def load(self, section, vendor, file):
+        if not self.copy:
+            try:
+                text = self.fetch(RAW + urllib.parse.quote(f"{section}/{vendor}/{file}"))
+            except OSError as e:
+                self.use_copy(e)
+        data = parse_type(text) if not self.copy else copied(
+            *self.copy["files"][section][vendor][file])
+        data["interfaces"] = CORRECTIONS.get(file, data["interfaces"])
+        return {**data, "file": f"{section}/{vendor}/{file}"}
+
+    def find(self, section, vendor, models, words=(), pick=None):
+        """Library entry for a model; pick(names) lets the operator settle a doubt."""
+        vendor = next((v for v in self.folder(section) if v.casefold() == vendor.casefold()), "")
+        files = [f for f in self.folder(section, vendor) if re.search(r"\.ya?ml$", f)] \
+            if vendor else []
+        stems = {f: norm(re.sub(r"\.ya?ml$", "", f)) for f in files}
+        wanted = [re.sub(r"^FG[TR]_", "FG-", w) for w in (*models, *words)]
+        # The library spells UDM out
+        wanted += ["UniFi-Dream-Machine" + re.sub(r"-SE$", "-Special-Edition", w[3:])
+                   for w in wanted if re.match(r"UDM\b", w)]
+        # Cisco adds a licence letter to the model: C9300-48P-E
+        wanted += [re.sub(r"-[AELSKM]$", "", w) for w in models if re.search(r"\w-[AELSKM]$", w)]
+        keys = [k for k in dict.fromkeys(map(norm, wanted)) if len(k) >= 3]
+        for test in (lambda s, k: s == k, lambda s, k: len(k) >= 6 and s.endswith(k)):
+            for k in keys:
+                hits = [f for f in files if test(stems[f], k)]
+                if len(hits) == 1:
+                    return self.load(section, vendor, hits[0])
+        if not keys or not files:
+            return None
+        # Variants that differ only in mounting, airflow or power supply have the same ports
+        for k in keys:
+            same = [self.load(section, vendor, f) for f in files if len(k) >= 6 and re.fullmatch(
+                "[a-z]*" + re.escape(k) + r"(rm|in|out|pc|ac|dc|f|r|afo|afi|clf|clr|fronttoback|backtofront)",
+                stems[f])]
+            if same and all(t["interfaces"] == same[0]["interfaces"] for t in same):
+                return same[0]
+            start = [f for f in files if stems[f].startswith(k)]
+            if vendor == "MikroTik" and len(k) >= 6 and len(start) == 1:
+                return self.load(section, vendor, start[0])
+
+        def closeness(f):
+            return max(difflib.SequenceMatcher(None, stems[f], k).ratio()
+                       + (k in stems[f]) for k in keys)
+        near = sorted(files, key=closeness, reverse=True)[:8]
+        near = [f for f in near if closeness(f) > 0.6]
+        for f in near:  # the file may carry the exact part number (HPE J9776A)
+            t = self.load(section, vendor, f)
+            if {norm(p) for p in re.split(r"[\s,;/()]+", t["part_number"]) if p} & set(keys):
+                return t
+        parts = {norm(w) for w in wanted if re.fullmatch(HPE_PART, w)}
+        if parts and vendor == "HPE":  # part numbers are only inside the files, so read them all
+            print("   Searching the library for the part number ...", flush=True)
+            with ThreadPoolExecutor(12) as pool:
+                every = [({norm(p) for p in re.split(r"[\s,;/()]+", t["part_number"]) if p}, t)
+                         for t in pool.map(lambda f: self.load(section, vendor, f), files)]
+            for t in (t for numbers, t in every if numbers & parts):
+                return t
+            # JL728B is a later revision of JL728A, with the same ports
+            for t in (t for numbers, t in every if {n[:-1] for n in numbers
+                      if re.fullmatch(HPE_PART, n.upper())} & {p[:-1] for p in parts}):
+                print(f"   Using {t['part_number']}, another revision of the same switch.")
+                return t
+        chosen = pick([re.sub(r"\.ya?ml$", "", f) for f in near]) if pick and near else None
+        return self.load(section, vendor, near[chosen]) if chosen is not None else None
+
+
+SHORT = {"gigabitethernet": "gi", "gigabit": "gi", "fastethernet": "fa", "ethernet": "eth", "et": "eth",
+         "tengigabitethernet": "te", "tengige": "te", "ten-gigabitethernet": "te",
+         "twogigabitethernet": "tw", "fivegigabitethernet": "fi", "twentyfivegige": "twe",
+         "fortygigabitethernet": "fo", "fortygige": "fo", "hundredgige": "hu",
+         "hundredgigabitethernet": "hu", "appgigabitethernet": "ap", "port": "", "management": "mgmt"}
+
+
+def canon(name):
+    """'GigabitEthernet1/0/1' and 'Gi1/0/1' both become 'gi1/0/1'."""
+    name = re.sub(r"\s+", "", name.lower())
+    m = re.match(r"([a-z-]+)(.*)$", name)
+    return SHORT.get(m[1], m[1]) + m[2] if m else name
+
+
+def port_number(name):
+    m = re.search(r"port:? *(\d+)", name, re.I)
+    return int(m[1]) if m else int((re.findall(r"\d+", name) or [-1])[-1])
+
+
+def renumber(name, unit):
+    """Library names are written for stack unit 1."""
+    return re.sub(r"^([a-z-]*)\d+(/(?:\d+|\{module\})/\d+)$", rf"\g<1>{unit}\2", name)
+
+
+def match_ports(ports, entry, unit=None, in_order=False):
+    """{ifIndex: library type} for the ports of one unit or module."""
+    exact, patterns, numbers, plain = {}, [], {}, []
+    for i in entry["interfaces"]:
+        n = canon(re.sub(r"\{vc_position:(\d+)\}", r"\1", i["name"]))
+        n = re.sub(r"^\.", "", n)  # "port.1"
+        if unit is not None:
+            n = renumber(n, unit)
+        if "{" in n:
+            patterns.append((re.compile(re.sub(r"\\\{[^}]*\\?\}", 
+                                               r"[a-z]" if re.search(r"\}\d", n) else r"\\d+",
+                                               re.escape(n)) + "$"), i["type"]))
+        else:
+            exact[n] = i["type"]
+        if socket_name(i["type"]) and i["mgmt_only"].lower() != "true":
+            plain.append(i)
+            numbers[port_number(i["name"])] = i["type"]
+    out = {}
+    for p in ports:
+        for n in (canon(p["name"]), canon(p["descr"]), canon(p.get("short", "")).lstrip(".")):
+            hit = exact.get(n) or next((t for r, t in patterns if r.match(n)), None)
+            if hit:
+                out[p["index"]] = hit
+                break
+    if in_order and len(plain) == len(ports) > len(out):
+        # Ports renamed by the owner, or numbered per speed: go by their order if that fits
+        guess = {p["index"]: i["type"] for p, i in zip(ports, plain)}
+        if all(guess[i] == k for i, k in out.items()) and all(
+                p["oper"] != 1 or p["mbit"] <= nominal_mbit(guess[p["index"]]) for p in ports):
+            return guess
+    if out or patterns:
+        return out
+    # Different naming on both sides: use the port numbers, but only if they line up exactly
+    seen = {}
+    for p in ports:
+        if not re.match(r"(mgmt|management|oob|me\d)", p["name"], re.I):
+            seen.setdefault(port_number(p["name"]), []).append(p["index"])
+    if len(numbers) == len(plain) and set(seen) == set(numbers) \
+            and all(len(v) == 1 for v in seen.values()):
+        return {v[0]: numbers[n] for n, v in seen.items()}
+    return {}
+
+
+def add_sockets(dev, lib, pick=None):
+    """Fill in each port's socket type from the online library."""
+    ports = [p for p in dev["ports"] if p["role"] in ("ethernet", "fibrechannel")]
+    if dev["vendor"] == 14988:  # RouterOS lists every lane of a QSFP cage; lane 1 stands for it
+        for p in ports:
+            m = re.match(r"(qsfpplus\d+|qsfp28-\d+|qsfp56-(?:dd-)?\d+)-(\d+)$", p["name"])
+            if m:
+                p["short"], p["lane"] = m[1], int(m[2])
+        ports = [p for p in ports if p.get("lane", 1) == 1]
+    gateway = [p for p in ports if re.fullmatch(r"eth\d+", p["name"])]
+    if dev["vendor"] in (41112, 10002) and len(gateway) > 2:  # eth0 is the port marked 1
+        for p in gateway:
+            p["short"] = f"port.{int(p['name'][3:]) + 1}"
+    by_unit = {}
+    for p in ports:
+        m = re.search(r"(\d+)/\d+/\d+$", p["name"])
+        if dev["vendor"] == 11 and not m:  # ProCurve stacks use unit/port
+            m = re.match(r"(\d+)/([A-Z]?\d+)$", p["name"])
+            if m:
+                p["short"] = m[2]
+        by_unit.setdefault(int(m[1]) if m else None, []).append(p)
+    slots = sorted(u for u in by_unit if u is not None)
+    models = dev["models"] or [""]
+    # In a stack each unit can be another model, and owns the ports starting with its number
+    stack = len(models) > 1 and len(models) == len(slots)
+    if not stack:
+        models = models[:1]
+    found, types = {}, {}
+    for n, model in enumerate(models):
+        words = [] if stack else dev["words"]
+        if (model, *words) not in found:
+            found[(model, *words)] = lib.find("device-types", dev["folder"],
+                                              [model] if model else [], words, pick)
+        entry = found[(model, *words)]
+        if not entry:
+            continue
+        mine = by_unit[slots[n]] + (by_unit.get(None, []) if n == 0 else []) if stack else ports
+        types.update(match_ports(mine, entry, slots[n] if stack else None,
+                                 dev["ubiquiti_or_mikrotik"]))
+        if entry["file"] not in dev["reference"]:
+            dev["reference"].append(entry["file"])
+        if n == 0 and re.fullmatch(HPE_PART, dev["model"]):
+            dev["model"] += f" {entry['model']}"  # a part number alone says little
+    left = [p for p in ports if p["index"] not in types]
+    for model in dev["modules"]:  # uplink modules and line cards
+        entry = lib.find("module-types", dev["folder"], [model]) if left else None
+        if not entry:
+            continue
+        got = {}
+        for u in slots or [None]:
+            for i, t in match_ports(by_unit.get(u, []) if slots else left, entry, u).items():
+                got.setdefault(i, t)
+        got = {i: t for i, t in got.items() if i not in types}
+        if got:
+            types.update(got)
+            dev["reference"].append(entry["file"])
+    for p in ports:
+        kind = types.get(p["index"], "")
+        name, top = socket_name(kind), nominal_mbit(kind)
+        if not name or (p["oper"] == 1 and top and p["mbit"] > top):
+            continue  # a port running faster than its supposed socket was matched wrongly
+        p.update(socket=name, source="NetBox device type library", kind=kind)
+        if p["oper"] != 1 and top:
+            p["mbit"] = top
+
+
+def lookup_online(dev, lib):
+    """Socket types for the whole device; asks for the model when the device is vague about it."""
+    if not dev["folder"]:
+        warn("The manufacturer is unknown, so socket types can't be looked up.")
+        return
+
+    def pick(names):
+        i = choose(f"No exact match online for \"{dev['model']}\". Is it one of these?",
+                   ["None of these", *names])
+        return i - 1 if i else None
+    while True:
+        try:
+            add_sockets(dev, lib, pick)
+        except (OSError, ValueError, KeyError) as e:
+            warn(f"Socket lookup on GitHub failed: {e}")
+            return
+        if dev["reference"]:
+            print("   Found " + ", ".join(dev["reference"]))
+            return
+        warn(f"\"{dev['model'] or 'This model'}\" isn't in the online library.")
+        typed = ask("Another model name to look up (blank to go on without)")
+        if not typed:
+            return
+        dev["models"], dev["words"] = [typed], []
+
+
+def show(dev):
+    heading("Found")
+    lines = [f"  {label + ':':14}{dev[key] or '-'}" for label, key in (
+        ("Name", "name"), ("Manufacturer", "manufacturer"), ("Model", "model"),
+        ("Serial", "serial"), ("Software", "software"), ("Location", "location"),
+        ("Contact", "contact"))]
+    if len(dev["units"]) > 1:
+        lines.append("  Stack units:  "
+                     + ", ".join(f"{u['model']} ({u['serial']})" for u in dev["units"]))
+    lines += ["", f"  {'Port':<24}{'Up':<4}{'Mbit/s':>8}  {'Socket':<14}VLANs (t = tagged)"]
+    for p in dev["ports"]:
+        v = [f"{n}{'t' if t else ''}" for n, t in sorted(p["vlans"].items())]
+        v = ",".join(v[:10]) + (f" +{len(v) - 10} more" if len(v) > 10 else "")
+        lines.append(
+            f"  {p['name'][:23]:<24}{'yes' if p['oper'] == 1 else '-':<4}{p['mbit']:>8}  "
+            f"{p['socket'] or '-':<14}{v}{'  ' + ' '.join(p['ips']) if p['ips'] else ''}")
+    page([*lines, "", "  VLANs: " + (", ".join(f"{v} {n}".strip() for v, n in dev["vlans"].items()) or "none")])
+    blank = sum(not p["socket"] and p.get("lane", 1) == 1 for p in dev["ports"]
+                if p["role"] in ("ethernet", "fibrechannel"))
+    if blank:
+        warn(f"No socket type known for {blank} port(s); they are left blank in GLPI.")
+    if dev["vendor"] in (41112, 10002) and \
+            sum(p["role"] == "ethernet" for p in dev["ports"]) < 3:
+        warn("This UniFi model doesn't list its switch ports over SNMP, only its own connection.")
+    if not any(p["vlans"] for p in dev["ports"]):
+        warn("The device didn't report which VLANs its ports are in.")
+
+
+# ------------------------------------------------------------- GLPI client
+
+
+class GlpiError(Exception):
+    def __init__(self, code, message="", status=0):
+        super().__init__(f"{code}: {message}" if message else code)
+        self.code, self.status = code, status
+
+
+HINTS = {
+    "ERROR_LOGIN_WITH_CREDENTIALS_DISABLED":
+        "In GLPI: Setup > General > API, turn on \"Enable login with credentials\".",
+    "ERROR_NOT_ALLOWED_IP":
+        "In GLPI: Setup > General > API, add an API client whose IPv4 range covers this computer.",
+    "ERROR_GLPI_LOGIN": "GLPI rejected that user name or password.",
+}
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *a, **k):
+        return None  # never forward credentials to another address
+
+
+class Glpi:
+    def __init__(self, base, ctx=None):
+        self.base, self.token, self.app_token, self.entity = base, "", "", 0
+        handlers = [NoRedirect, urllib.request.ProxyHandler({})]
+        if ctx:
+            handlers.append(urllib.request.HTTPSHandler(context=ctx))
+        self.opener = urllib.request.build_opener(*handlers)
+        self.cache = {}
+
+    def raw(self, method, path, body=None, headers=None, timeout=60):
+        h = {"Content-Type": "application/json", "Accept": "application/json",
+             **(headers or {})}
+        if self.token:
+            h["Session-Token"] = self.token
+        if self.app_token:
+            h["App-Token"] = self.app_token
+        req = urllib.request.Request(f"{self.base}/{path}", method=method, headers=h,
+                                     data=None if body is None else json.dumps(body).encode())
+        try:
+            r = self.opener.open(req, timeout=timeout)
+        except urllib.error.HTTPError as e:
+            r = e
+        with r:
+            data = r.read().decode("utf-8-sig", "replace")
+            try:
+                data = json.loads(data)
+            except ValueError:
+                data = None
+            return r.status, data, r.headers
+
+    def call(self, method, path, body=None, headers=None):
+        try:
+            status, data, _ = self.raw(method, path, body, headers)
+        except OSError as e:
+            raise GlpiError("CONNECTION", str(getattr(e, "reason", e))) from e
+        if status >= 400:
+            if isinstance(data, list) and data and isinstance(data[0], str):
+                msg = data[1] if len(data) > 1 else ""
+                raise GlpiError(data[0], msg if isinstance(msg, str) else json.dumps(msg), status)
+            raise GlpiError(f"HTTP_{status}", "", status)
+        if data is None:
+            raise GlpiError("BAD_REPLY", "the server did not return JSON", status)
+        return data
+
+    def login(self, user, password):
+        cred = base64.b64encode(f"{user}:{password}".encode()).decode()
+        self.token = self.call("GET", "initSession",
+                               headers={"Authorization": "Basic " + cred})["session_token"]
+
+    def logout(self):
+        try:
+            self.call("GET", "killSession")
+        except GlpiError:
+            pass
+        self.token = ""
+
+    # -- reading
+
+    def listing(self, itemtype, **filters):
+        q = {"range": "0-9999", **{f"searchText[{k}]": v for k, v in filters.items()}}
+        data = self.call("GET", f"{itemtype}?{urllib.parse.urlencode(q)}")
+        return data if isinstance(data, list) else []
+
+    @staticmethod
+    def same(a, b):
+        # GLPI 10 stores & < > as HTML entities
+        return html.unescape(str(a or "")).strip().casefold() == str(b).strip().casefold()
+
+    def find_all(self, itemtype, field, value):
+        """Exact, case-insensitive matches on one text column."""
+        # Search on the longest run that no GLPI version escapes, compare exactly here
+        seg = max(re.split(r"[^\w .,()+/-]|_", value), key=len).strip()
+        if not seg:
+            return []
+        return [r for r in self.listing(itemtype, **{field: seg})
+                if self.same(r.get(field), value)]
+
+    # -- writing
+
+    def add(self, itemtype, /, **fields):
+        return int(self.call("POST", itemtype, {"input": fields})["id"])
+
+    def add_many(self, itemtype, rows, size=50):
+        """Bulk add; returns a list of ids aligned with rows (None where it failed)."""
+        ids, errors = [], []
+        for i in range(0, len(rows), size):
+            chunk = rows[i:i + size]
+            try:
+                res = self.call("POST", itemtype, {"input": chunk})
+                res = res if isinstance(res, list) else [res]
+                # A partial failure is reported as ["ERROR_GLPI_PARTIAL_ADD", [...]]
+                if res and isinstance(res[0], str):
+                    res = next((x for x in res if isinstance(x, list)), [])
+            except GlpiError as e:
+                res = []
+                errors.append(str(e))
+            got = [int(r["id"]) if isinstance(r, dict) and r.get("id") else None for r in res]
+            errors += [html.unescape(str(r.get("message"))) for r in res
+                       if isinstance(r, dict) and not r.get("id") and r.get("message")]
+            ids += (got + [None] * len(chunk))[:len(chunk)]
+        return ids, errors
+
+    def dropdown(self, itemtype, name, **extra):
+        """Id of a dropdown entry, created if it does not exist yet; 0 for blank."""
+        name = clean(name)[:250]
+        if not name:
+            return 0
+        key = (itemtype, name.casefold(), tuple(sorted(extra.items())))
+        if key not in self.cache:
+            hits = [r for r in self.find_all(itemtype, "name", name)
+                    if all(str(r.get(k)) == str(v) for k, v in extra.items())]
+            self.cache[key] = hits[0]["id"] if hits else self.add(itemtype, name=name, **extra)
+        return self.cache[key]
+
+
+# ------------------------------------------------------- finding the server
+
+
+def tls_context():
+    return ssl.create_default_context()
+
+
+def pinned_context(host, port):
+    """Offer to trust one specific certificate, identified by its fingerprint."""
+    probe = ssl._create_unverified_context()  # only used to fetch the certificate
+    with socket.create_connection((host, port), 15) as s, \
+            probe.wrap_socket(s, server_hostname=host) as t:
+        der = t.getpeercert(True)
+    fp = hashlib.sha256(der).hexdigest().upper()
+    warn(f"The certificate of {host} is not trusted here (self-signed or internal CA).")
+    print("   SHA-256 fingerprint:")
+    for i in range(0, 64, 32):
+        print("     " + ":".join(fp[j:j + 2] for j in range(i, i + 32, 2)))
+    if ask("   Trust this certificate for this session? Type yes to accept").lower() != "yes":
+        return None
+    ctx = ssl.create_default_context(cadata=ssl.DER_cert_to_PEM_cert(der))
+    ctx.verify_flags &= ~ssl.VERIFY_X509_STRICT
+    ctx.verify_flags |= ssl.VERIFY_X509_PARTIAL_CHAIN
+    ctx.check_hostname = False  # exactly one certificate is accepted
+    return ctx
+
+
+def candidates(address):
+    """Base URLs to try, HTTPS before HTTP."""
+    address = address.strip().rstrip("/")
+    m = re.match(r"(https?)://(.*)", address, re.I)
+    schemes, rest = ([m.group(1).lower()], m.group(2)) if m else (["https", "http"], address)
+    rest = re.sub(r"/(apirest\.php|api\.php)(/.*)?$", "", rest)
+    host, slash, path = rest.partition("/")
+    if host.count(":") > 1 and not host.startswith("["):
+        host = f"[{host}]"  # bare IPv6 address
+    paths = ["/" + path] if slash and path else ["", "/glpi"]
+    return [(f"{s}://{host}", [p + a for p in paths for a in ("/apirest.php", "/api.php/v1")])
+            for s in schemes]
+
+
+def looks_like_api(status, data):
+    return isinstance(data, list) and bool(data) and str(data[0]).startswith("ERROR")
+
+
+def probe(base, ctx, hops=3):
+    """Base URL if a GLPI API answers there (following redirects), else ''."""
+    g = Glpi(base, ctx)
+    status, data, headers = g.raw("GET", "initSession", timeout=15)
+    loc = headers.get("Location")
+    if status in (301, 302, 307, 308) and loc and hops:
+        loc = urllib.parse.urljoin(base + "/initSession", loc).split("?")[0].rstrip("/")
+        if loc.endswith("/initSession"):
+            return probe(loc[:-len("/initSession")], ctx, hops - 1)
+        return ""
+    return base if looks_like_api(status, data) else ""
+
+
+def locate_server(address):
+    """Return a Glpi client for the address the operator typed, or None."""
+    for root, paths in candidates(address):
+        u = urllib.parse.urlsplit(root)
+        ctx = tls_context() if u.scheme == "https" else None
+        i = 0
+        while i < len(paths):
+            try:
+                base = probe(root + paths[i], ctx)
+            except OSError as e:
+                reason = getattr(e, "reason", e)
+                if isinstance(reason, ssl.SSLCertVerificationError):
+                    try:
+                        pinned = pinned_context(u.hostname, u.port or 443)
+                    except OSError as e2:
+                        warn(str(e2))
+                        pinned = None
+                    if pinned is None:
+                        return None  # do not fall back to plain HTTP after a refusal
+                    if ctx and ctx.check_hostname is False:
+                        warn(f"Still not accepted: {reason}")
+                        return None
+                    ctx = pinned
+                    continue
+                print(f"   {root}: {reason}")
+                break
+            if base:
+                if base.startswith("http://"):
+                    warn(f"{base} is not encrypted: your GLPI password "
+                         "would cross the network in clear text.")
+                    if ask("   Continue anyway? Type yes to accept").lower() != "yes":
+                        return None
+                print(f"   Found the GLPI API at {base}")
+                return Glpi(base, ctx)
+            i += 1
+    warn("No GLPI REST API answered there. Check the address, the network, and that "
+         "Setup > General > API > \"Enable Rest API\" is on.")
+    return None
+
+
+def connect():
+    """Prompt until logged in."""
+    while True:
+        address = ask("\nGLPI server IP or DNS name")
+        g = locate_server(address) if address else None
+        while g:
+            user = ask("GLPI user name")
+            password = getpass.getpass("GLPI password: ")
+            try:
+                try:
+                    g.login(user, password)
+                except GlpiError as e:
+                    if "APP_TOKEN" not in e.code:
+                        raise
+                    print("This GLPI server also requires an application token "
+                          "(Setup > General > API > your API client).")
+                    g.app_token = ask("App-Token")
+                    g.login(user, password)
+                pick_entity(g)
+                return g
+            except GlpiError as e:
+                warn(f"Login failed: {HINTS.get(e.code) or e}")
+                g.app_token = ""
+                if g.token:
+                    g.logout()
+                if choose("What next?", ["Try the login again", "Use another server"]):
+                    break
+
+
+def pick_entity(g):
+    ents = g.call("GET", "getMyEntities?is_recursive=true").get("myentities", [])
+    ents = list(ents.values()) if isinstance(ents, dict) else ents
+    if not ents:
+        raise GlpiError("NO_ENTITY", "this account has no access to any entity")
+    i = 0
+    if len(ents) > 1:
+        i = choose("Which GLPI entity does the device belong to?",
+                   [html.unescape(str(e.get("name"))) for e in ents])
+    g.entity = int(ents[i]["id"])
+    g.call("POST", "changeActiveEntities", {"entities_id": g.entity, "is_recursive": False})
+
+
+# ---------------------------------------------------------- sending to GLPI
+
+INSTANCE = {"ethernet": "NetworkPortEthernet", "fibrechannel": "NetworkPortFiberchannel",
+            "wifi": "NetworkPortWifi", "lag": "NetworkPortAggregate",
+            "virtual": "NetworkPortAlias", "loopback": "NetworkPortLocal"}
+KINDS = ["Switch", "Router", "Firewall", "Wireless access point", "Other"]
+
+
+def existing_device(g, dev):
+    """(GLPI entry, matching field): by serial number, or by name if either side has no serial."""
+    g.call("POST", "changeActiveEntities", {"entities_id": "all"})
+    try:
+        for field in ("serial", "name"):
+            hits = g.find_all("NetworkEquipment", field, dev[field]) if dev[field] else []
+            if field == "name" and dev["serial"]:
+                hits = [h for h in hits if not h.get("serial")]
+            if hits:
+                return hits[0], field
+        return None, ""
+    finally:
+        g.call("POST", "changeActiveEntities", {"entities_id": g.entity, "is_recursive": False})
+
+
+def port_fields(p):
+    f = {"name": p["name"], "logical_number": p["index"], "mac": p["mac"],
+         "ifdescr": p["descr"], "ifalias": p["alias"], "ifmtu": p["mtu"],
+         "ifspeed": p["mbit"] * 1_000_000, "ifinternalstatus": str(p["admin"] or ""),
+         "ifstatus": str(p["oper"] or ""), "trunk": int(p["trunk"]),
+         "portduplex": str(p["duplex"]) if p["duplex"] in (2, 3) else ""}
+    if p["role"] in ("ethernet", "fibrechannel"):
+        f["speed"] = p["mbit"]
+    if p["role"] == "ethernet":
+        f["type"] = "T" if p["socket"] == "RJ45" else p["media"]
+    return f
+
+
+def socket_comment(p, old=""):
+    """The socket's type as a comment line; other lines that are already there are kept.
+
+    It is not set as the socket model: GLPI's cable form hides sockets that have a model
+    until the same model is chosen there.
+    """
+    line = f"Socket type: {p['socket']}" + (f" ({p['source']})" if p["source"] else "")
+    new, n = re.subn(r"(?m)^Socket type:.*$", lambda _: line, old.replace("\r", ""), count=1)
+    return new if n else "\n".join(filter(None, [old.strip(), line]))
+
+
+def push(g, dev, kind, old=None):
+    """Create or update the device with its ports, VLANs and sockets; returns (id, problems)."""
+    problems, ent = [], int(old["entities_id"]) if old else g.entity
+    if old and ent != g.entity:
+        g.entity = ent
+        g.call("POST", "changeActiveEntities", {"entities_id": ent, "is_recursive": False})
+
+    def attempt(label, fn, *a, **k):
+        """One refused item must not lose the rest of the device."""
+        try:
+            return fn(*a, **k)
+        except GlpiError as e:
+            if e.code in ("CONNECTION", "ERROR_SESSION_TOKEN_INVALID"):
+                raise
+            problems.append(f"{label}: {e}")
+            return 0
+
+    def drop(itemtype, name, **extra):
+        return attempt(f"{itemtype} \"{name}\"", g.dropdown, itemtype, name, **extra)
+
+    def update(itemtype, id_, **fields):
+        return g.call("PUT", f"{itemtype}/{id_}", {"input": {"id": id_, **fields}})
+
+    def children(parent, id_, itemtype):
+        rows = g.call("GET", f"{parent}/{id_}/{itemtype}?range=0-9999")
+        return rows if isinstance(rows, list) else []
+
+    fields = {"name": dev["name"], "serial": dev["serial"], "sysdescr": dev["descr"],
+              "contact": dev["contact"],
+              "manufacturers_id": drop("Manufacturer", dev["manufacturer"]),
+              "networkequipmentmodels_id": drop("NetworkEquipmentModel", dev["model"])}
+    # An existing location is used, but none is invented from free text in the device
+    place = attempt("Location", g.find_all, "Location", "name", dev["location"]) \
+        if dev["location"] else []
+    if place:
+        fields["locations_id"] = place[0]["id"]
+    if old:
+        did = int(old["id"])
+        update("NetworkEquipment", did, **{k: v for k, v in fields.items() if v})
+        print(f"   Updating network device {did}")
+    else:
+        notes = [f"Read over SNMP from {dev['address']} on {datetime.date.today().isoformat()}"]
+        if dev["software"]:
+            notes.append(f"Software: {dev['software']}")
+        if dev["location"] and not place:
+            notes.append(f"Location set on the device: {dev['location']}")
+        if len(dev["units"]) > 1:
+            notes += [f"Stack unit {n}: {u['model']}, serial {u['serial']}"
+                      for n, u in enumerate(dev["units"], 1)]
+        did = g.add("NetworkEquipment", entities_id=ent, comment="\n".join(notes),
+                    networkequipmenttypes_id=drop("NetworkEquipmentType", kind), **fields)
+        print(f"   Network device created with id {did}")
+    location = fields.get("locations_id") or (old or {}).get("locations_id") or 0
+
+    print(f"   {len(dev['ports'])} ports ...", flush=True)
+    had = {html.unescape(str(r["name"])): r
+           for r in (children("NetworkEquipment", did, "NetworkPort") if old else [])}
+    plugged = {int(r["networkports_id"]): r for r in attempt(
+        "Sockets", g.listing, "Glpi\\Socket", items_id=did) or []
+        if int(r["items_id"] or 0) == did and r["itemtype"] == "NetworkEquipment"} if old else {}
+    ids, fresh = {}, set()
+    # Link aggregates come last, because they refer to their member ports
+    for p in sorted(dev["ports"], key=lambda p: p["role"] == "lag"):
+        inside = [ids[m["index"]] for m in dev["ports"]
+                  if m["lag"] == p["index"] != m["index"] and m["index"] in ids]
+        f, label = port_fields(p), f"Port {p['name']}"
+        if p["name"] in had:
+            pid = int(had[p["name"]]["id"])
+            if p["role"] == "lag":
+                f["networkports_id_list"] = inside
+            if pid in plugged:  # GLPI unplugs the port's socket unless it is named here
+                f["sockets_id"] = plugged[pid]["id"]
+            # _create_children makes GLPI pass speed, type and members on to the port's subtype
+            attempt(label, update, "NetworkPort", pid, _create_children=1, **f)
+        else:
+            if p["ips"]:
+                f.update({"NetworkName_name": "", "NetworkName__ipaddresses": {
+                    str(-n): ip for n, ip in enumerate(p["ips"], 1)}})
+            if p["role"] == "lag":
+                f["networkports_id_list"] = inside
+            pid = attempt(label, g.add, "NetworkPort", items_id=did, itemtype="NetworkEquipment",
+                          entities_id=ent, instantiation_type=INSTANCE[p["role"]],
+                          _create_children=1, **f)
+            if pid:
+                fresh.add(p["index"])
+        if pid:
+            ids[p["index"]] = pid
+    for p in dev["ports"]:  # new addresses on ports that were already in GLPI
+        if p["index"] in fresh or p["index"] not in ids or not p["ips"]:
+            continue
+        label = f"Addresses of {p['name']}"
+        names = attempt(label, children, "NetworkPort", ids[p["index"]], "NetworkName") or []
+        known = {r["name"] for n in names
+                 for r in attempt(label, children, "NetworkName", n["id"], "IPAddress") or []}
+        new = {str(-n): ip for n, ip in enumerate((i for i in p["ips"] if i not in known), 1)}
+        if new and names:
+            attempt(label, update, "NetworkName", names[0]["id"], entities_id=ent,
+                    _ipaddresses=new)
+        elif new:
+            attempt(label, g.add, "NetworkName", itemtype="NetworkPort", name="",
+                    items_id=ids[p["index"]], entities_id=ent, _ipaddresses=new)
+    if dev["vlans"]:
+        print(f"   {len(dev['vlans'])} VLANs ...", flush=True)
+        known = {}
+        for r in attempt("VLANs", g.listing, "Vlan") or []:
+            known.setdefault(int(r["tag"] or 0), []).append(r)
+        vid = {}
+        for v, name in dev["vlans"].items():
+            same = [r for r in known.get(v, []) if g.same(r["name"], name)] or known.get(v, [])
+            vid[v] = same[0]["id"] if same else attempt(
+                f"VLAN {v}", g.add, "Vlan", name=name or f"VLAN {v}", tag=v, entities_id=ent)
+        links = []
+        for p in dev["ports"]:
+            if p["index"] not in ids:
+                continue
+            want = {int(vid[v]): int(t) for v, t in p["vlans"].items() if vid.get(v)}
+            if p["index"] not in fresh:
+                for r in attempt(p["name"], children, "NetworkPort", ids[p["index"]],
+                                 "NetworkPort_Vlan") or []:
+                    if want.get(int(r["vlans_id"])) == int(r["tagged"]):
+                        del want[int(r["vlans_id"])]  # already right
+                    elif dev["vlans_complete"]:
+                        attempt(p["name"], g.call, "DELETE", f"NetworkPort_Vlan/{r['id']}")
+                    else:
+                        want.pop(int(r["vlans_id"]), None)
+            links += [{"networkports_id": ids[p["index"]], "vlans_id": v, "tagged": t}
+                      for v, t in want.items()]
+        _, errors = g.add_many("NetworkPort_Vlan", links)
+        problems.extend(f"VLAN on port: {e}" for e in errors)
+
+    plugs = [p for p in dev["ports"] if p["socket"] and p["index"] in ids]
+    if plugs:
+        print(f"   {len(plugs)} sockets ...", flush=True)
+        rows = []
+        for p in plugs:
+            pid = ids[p["index"]]
+            if pid in plugged:
+                had_one = plugged[pid]
+                note = socket_comment(p, html.unescape(had_one["comment"] or ""))
+                if int(had_one["socketmodels_id"]) or not g.same(had_one["comment"], note):
+                    attempt(f"Socket {p['name']}", update, "Glpi\\Socket", had_one["id"],
+                            socketmodels_id=0, comment=note)
+                continue
+            rows.append({"name": p["name"], "position": p["index"],
+                         "wiring_side": 2, "itemtype": "NetworkEquipment", "items_id": did,
+                         "networkports_id": pid, "locations_id": location,
+                         "comment": socket_comment(p)})
+        _, errors = g.add_many("Glpi\\Socket", rows)
+        problems.extend(f"Socket: {e}" for e in errors)
+    gone = sorted(set(had) - {p["name"] for p in dev["ports"]})
+    if gone:
+        problems.append("In GLPI but no longer on the device (left alone): " + ", ".join(gone))
+    return did, problems
+
+
+# ------------------------------------------------------------------- main
+
+
+def read_device(address, port):
+    """Prompt for credentials until the device answers; None to give up."""
+    while True:
+        auth, v1 = ask_credentials()
+        s = Snmp(address, port, auth, v1)
+        try:
+            if s.get("1.3.6.1.2.1.1.2.0", "1.3.6.1.2.1.1.1.0") == [None, None]:
+                raise SnmpError("it answered, but these credentials can't read anything")
+            print("Reading the device ...")
+            return {**scan(s), "address": address}
+        except (SnmpError, OSError, api.PySnmpError) as e:
+            warn(f"SNMP failed: {e}")
+            print("   Check that SNMP is on, that the community or user is right, and that\n"
+                  "   the device and any firewall allow UDP port 161 from this computer.")
+        finally:
+            s.close()
+        if choose("What next?", ["Try other credentials", "Skip this device"]):
+            return None
+
+
+def one_device(address, args, lib, g):
+    """Scan one device and send it to GLPI; returns the GLPI session."""
+    dev = read_device(address, args.snmp_port)
+    if not dev:
+        return g
+    if not dev["models"]:
+        print(f"\nThe device describes itself as: {dev['descr'] or '(nothing)'}")
+        dev["model"] = ask("Model (as printed on the device)", dev["model"])
+        dev["words"].insert(0, dev["model"])
+    if not args.offline:
+        print("Looking up socket types online ...")
+        lookup_online(dev, lib)
+    show(dev)
+    if args.json:
+        with open(args.json, "w", encoding="utf-8") as f:
+            json.dump(dev, f, indent=1)
+        print(f"\nSaved to {args.json}")
+    if args.dry_run:
+        return g
+    if not g:
+        g = connect()
+    (old, how), kind = existing_device(g, dev), ""
+    if old:
+        entry = f"{html.unescape(str(old['name']))} (id {old['id']})"
+        # Two switches can share a name such as "Switch", so a name alone is never the default
+        what = choose(f"GLPI already has this device: {entry}. What should happen?"
+                      if how == "serial" else f"GLPI has a device with the same name: {entry}. "
+                      "There is no serial number to confirm it's the same one. What should happen?",
+                      ["Update it (ports, VLANs and sockets are brought in line)",
+                       "Add a new entry", "Don't send it"], 0 if how == "serial" else 2)
+        if what == 2:
+            return g
+        old = None if what else old
+    if not old:
+        kind = KINDS[choose("What is it?", KINDS, 0 if dev["bridge"] else 1)]
+        kind = ask("Type") if kind == "Other" else kind
+        if ask("Add this device to GLPI? (yes/no)", "yes").lower() not in ("y", "yes"):
+            return g
+    heading("Sending to GLPI")
+    try:
+        did, problems = push(g, dev, kind, old)
+    except GlpiError as e:
+        warn(f"Stopped: {HINTS.get(e.code) or e}")
+        print("   What was already sent stays in GLPI. Run the script again and choose Update.")
+        return None if e.code in ("CONNECTION", "ERROR_SESSION_TOKEN_INVALID") else g
+    for p in dict.fromkeys(problems):
+        warn(p)
+    root = re.sub(r"/(apirest\.php|api\.php/v1)$", "", g.base)
+    print(f"\nDone: {root}/front/networkequipment.form.php?id={did}")
+    return g
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Scan a network device over SNMP and add it to GLPI.")
+    ap.add_argument("device", nargs="?", help="IP address or DNS name (asked for if left out)")
+    ap.add_argument("--dry-run", action="store_true", help="scan and show only, don't use GLPI")
+    ap.add_argument("--offline", action="store_true", help="don't look up socket types online")
+    ap.add_argument("--json", metavar="FILE", help="also save what was found to a file")
+    ap.add_argument("--snmp-port", type=int, default=161)
+    args = ap.parse_args()
+    if os.name == "nt":
+        os.system("")  # turns on colours in the Windows console
+    lib, g, address = Library(), None, args.device
+    try:
+        while True:
+            address = address or ask("\nNetwork device IP or DNS name (blank to finish)")
+            if not address:
+                return
+            try:
+                socket.getaddrinfo(address, args.snmp_port)
+                g = one_device(address, args, lib, g)
+            except socket.gaierror:
+                warn(f"{address} can't be found in DNS.")
+            if args.device:
+                return
+            address = None
+    finally:
+        if g:
+            g.logout()
+
+
+if __name__ == "__main__":
+    try:
+        import pysnmp.hlapi.v3arch.asyncio as api
+        from pysnmp.error import PySnmpError
+        api.PySnmpError = PySnmpError
+    except ImportError:
+        sys.exit("This script needs two packages. Install them with:\n"
+                 f"  {sys.executable} -m pip install pysnmp cryptography")
+    try:
+        main()
+    except (KeyboardInterrupt, EOFError):
+        print("\nStopped.")

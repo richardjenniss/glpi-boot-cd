@@ -1,0 +1,20 @@
+[Unit]
+Description=Windows to GLPI inventory (console)
+After=win2glpi-dhcp.service systemd-user-sessions.service live-config.service plymouth-quit.service
+Conflicts=getty@tty1.service
+
+[Service]
+ExecStart=/usr/local/sbin/win2glpi-console
+Environment=TERM=linux HOME=/root
+WorkingDirectory=/root
+StandardInput=tty-force
+StandardOutput=tty
+StandardError=tty
+TTYPath=/dev/tty1
+TTYReset=yes
+TTYVHangup=yes
+Restart=always
+RestartSec=1
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,8 @@
+# Build results. The ISO is too big for a Git repository.
+/win2glpi.iso
+/win2glpi.iso.sha256
+/build.log
+__pycache__/
+.DS_Store
+# An internal CA certificate added for a build stays on your computer
+/config/includes.chroot/usr/local/share/ca-certificates/*.crt

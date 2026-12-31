@@ -1,0 +1,1164 @@
+#!/usr/bin/python3
+"""win2glpi - inventory an offline Windows PC from a live CD and add it to GLPI.
+
+Windows volumes are only ever opened read-only. GLPI credentials are kept in
+memory and never written anywhere.
+"""
+import base64
+import datetime
+import getpass
+import hashlib
+import html
+import json
+import os
+import re
+import socket
+import ssl
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+try:
+    import hivex
+except ImportError:  # reported when a hive is actually needed
+    hivex = None
+
+MNT = "/mnt/win2glpi"
+OS_LINK = "/mnt/windows"
+REPORT = "/root/win2glpi-report.json"
+
+# ---------------------------------------------------------------- helpers
+
+
+def run(cmd, stdin=None, timeout=120):
+    """Run a command; return (rc, stdout, stderr) and never raise."""
+    try:
+        p = subprocess.run(cmd, input=stdin, capture_output=True, text=True,
+                           errors="replace", timeout=timeout)
+        return p.returncode, p.stdout, p.stderr
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return 127, "", str(e)
+
+
+def read(path):
+    try:
+        with open(path, errors="replace") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def heading(text):
+    print(f"\n\033[1m== {text} ==\033[0m")
+
+
+def warn(text):
+    print(f"\033[33m ! {text}\033[0m")
+
+
+def ask(prompt, default=""):
+    return input(f"{prompt}{f' [{default}]' if default else ''}: ").strip() or default
+
+
+def choose(title, options, default=0):
+    """Numbered menu; returns the index picked."""
+    print(title)
+    for i, o in enumerate(options, 1):
+        print(f"  {i}) {o}")
+    while True:
+        a = ask("Choice", str(default + 1))
+        if a.isdigit() and 1 <= int(a) <= len(options):
+            return int(a) - 1
+
+
+JUNK = re.compile(
+    r"^(to be filled by o\.?e\.?m\.?|default string|system (serial number|product name|"
+    r"manufacturer|version)|not specified|not applicable|not available|none|n/?a|unknown|"
+    r"no dimm|oem|o\.e\.m\.|chassis serial number|base board serial number|"
+    r"invalid|0+|x+|f+|123456789|1234567890?|<out of spec>|-+|\.+)$", re.I)
+
+
+def clean(v):
+    """Collapse whitespace and drop firmware placeholder text."""
+    v = re.sub(r"\s+", " ", str(v or "").replace("\0", "")).strip()
+    return "" if JUNK.match(v) else v
+
+
+def num(v):
+    m = re.search(r"\d+", str(v or ""))
+    return int(m.group()) if m else 0
+
+
+def to_mib(v):
+    m = re.match(r"\s*(\d+)\s*(k|M|G|T)i?B", str(v or ""), re.I)
+    if not m:
+        return 0
+    n = int(m.group(1))
+    return {"k": n // 1024, "m": n, "g": n * 1024, "t": n * 1024 ** 2}[m.group(2).lower()]
+
+
+# --------------------------------------------------------------- hardware
+
+
+def parse_dmidecode(text):
+    """Return a list of (dmi_type, {key: value})."""
+    out = []
+    for block in re.split(r"\n\s*\n", text):
+        m = re.search(r"DMI type (\d+)", block)
+        if not m:
+            continue
+        rec = {}
+        for line in block.splitlines():
+            k = re.match(r"\t([^\t:][^:]*):\s*(.*)$", line)
+            if k:
+                rec[k.group(1).strip()] = k.group(2).strip()
+        out.append((int(m.group(1)), rec))
+    return out
+
+
+def parse_lspci(text):
+    out = []
+    for block in re.split(r"\n\s*\n", text.strip()):
+        rec = dict(l.split(":\t", 1) for l in block.splitlines() if ":\t" in l)
+        if rec:
+            out.append(rec)
+    return out
+
+
+def flatten(devs):
+    for d in devs or []:
+        yield d
+        yield from flatten(d.get("children"))
+
+
+def lsblk():
+    _, out, _ = run(["lsblk", "-J", "-b", "-p", "-o",
+                     "NAME,KNAME,TYPE,SIZE,FSTYPE,LABEL,PARTTYPE,MODEL,SERIAL,TRAN,ROTA,MOUNTPOINT"])
+    try:
+        return json.loads(out)["blockdevices"]
+    except (ValueError, KeyError):
+        return []
+
+
+def boot_disk():
+    """Disk the live system booted from, so that it is never inventoried."""
+    _, src, _ = run(["findmnt", "-no", "SOURCE", "/run/live/medium"])
+    src = src.strip()
+    if not src.startswith("/dev/"):
+        return ""
+    _, parent, _ = run(["lsblk", "-dnpo", "PKNAME", src])
+    return parent.strip() or src
+
+
+LAPTOP = {"Portable", "Laptop", "Notebook", "Sub Notebook", "Convertible", "Detachable"}
+
+
+def network_ports():
+    _, out, _ = run(["ip", "-j", "addr"])
+    try:
+        links = json.loads(out)
+    except ValueError:
+        links = []
+    ports = []
+    for l in links:
+        name = l.get("ifname", "")
+        if not os.path.exists(f"/sys/class/net/{name}/device"):
+            continue  # loopback, bridges and other virtual interfaces
+        ports.append({
+            "name": name,
+            "mac": l.get("permaddr") or l.get("address", ""),
+            "wifi": os.path.isdir(f"/sys/class/net/{name}/wireless"),
+            "bus": os.path.basename(os.path.realpath(f"/sys/class/net/{name}/device")),
+            "ips": [a["local"] for a in l.get("addr_info", [])
+                    if a.get("scope") == "global" and a.get("local")],
+        })
+    return ports
+
+
+def collect_hardware():
+    dmi = parse_dmidecode(run(["dmidecode"])[1])
+
+    def of(t):
+        return [r for n, r in dmi if n == t]
+
+    def first(t):
+        return (of(t) or [{}])[0]
+
+    bios, system, board, chassis = first(0), first(1), first(2), first(3)
+    hw = {
+        "manufacturer": clean(system.get("Manufacturer")) or clean(board.get("Manufacturer")),
+        "model": clean(system.get("Product Name")) or clean(board.get("Product Name")),
+        "serial": clean(system.get("Serial Number")) or clean(chassis.get("Serial Number")),
+        "uuid": clean(system.get("UUID")),
+        "chassis": clean(chassis.get("Type")),
+        "asset_tag": clean(chassis.get("Asset Tag")),
+        "bios": {"vendor": clean(bios.get("Vendor")), "version": clean(bios.get("Version")),
+                 "date": clean(bios.get("Release Date"))},
+        "board": {"vendor": clean(board.get("Manufacturer")),
+                  "model": clean(board.get("Product Name")),
+                  "serial": clean(board.get("Serial Number"))},
+        "cpus": [], "memory": [], "disks": [], "gpus": [], "sound": [], "controllers": [],
+        "netcards": [], "ports": network_ports(),
+    }
+    if not re.fullmatch(r"[0-9A-Fa-f-]{36}", hw["uuid"]) or not hw["uuid"].strip("0-Ff"):
+        hw["uuid"] = ""
+
+    for c in of(4):
+        if "Unpopulated" in c.get("Status", ""):
+            continue
+        hw["cpus"].append({
+            "name": clean(c.get("Version")), "vendor": clean(c.get("Manufacturer")),
+            "mhz": num(c.get("Max Speed")), "cur_mhz": num(c.get("Current Speed")),
+            "cores": num(c.get("Core Count")), "threads": num(c.get("Thread Count"))})
+    if not any(c["name"] for c in hw["cpus"]):  # VMs often leave this blank
+        m = re.search(r"model name\s*:\s*(.+)", read("/proc/cpuinfo"))
+        n = os.cpu_count() or 1
+        hw["cpus"] = [{"name": m.group(1) if m else "Unknown CPU", "vendor": "",
+                       "mhz": 0, "cur_mhz": 0, "cores": n, "threads": n}]
+
+    for m in of(17):
+        size = to_mib(m.get("Size"))
+        if size:
+            hw["memory"].append({
+                "mib": size, "type": clean(m.get("Type")), "form": clean(m.get("Form Factor")),
+                "mhz": num(m.get("Configured Memory Speed") or m.get("Speed")),
+                "vendor": clean(m.get("Manufacturer")), "part": clean(m.get("Part Number")),
+                "serial": clean(m.get("Serial Number")), "slot": clean(m.get("Locator"))})
+
+    skip = boot_disk()
+    for d in lsblk():
+        if d["type"] != "disk" or d["name"] == skip or d.get("tran") == "usb" or not d["size"]:
+            continue
+        if re.search(r"/(zram|loop|nbd|fd|ram)\d|boot\d$|rpmb$", d["name"]):
+            continue
+        rota = d.get("rota") in (True, "1", 1)
+        hw["disks"].append({
+            "dev": d["name"], "model": clean(d.get("model")) or "Unknown disk",
+            "serial": clean(d.get("serial")), "mib": int(d["size"]) // 1024 ** 2,
+            "bus": (d.get("tran") or "").upper(), "kind": "HDD" if rota else "SSD"})
+
+    for p in parse_lspci(run(["lspci", "-Dvmm"])[1]):
+        cls = p.get("Class", "")
+        rec = {"name": p.get("Device", ""), "vendor": p.get("Vendor", ""),
+               "bus": p.get("Slot", ""), "class": cls}
+        if re.search(r"VGA|3D|Display", cls):
+            hw["gpus"].append(rec)
+        elif re.search(r"Audio|Multimedia audio", cls):
+            hw["sound"].append(rec)
+        elif re.search(r"Ethernet|Network", cls):
+            rec["mac"] = next((n["mac"] for n in hw["ports"] if n["bus"] == rec["bus"]), "")
+            hw["netcards"].append(rec)
+        elif "controller" in cls.lower():
+            hw["controllers"].append(rec)
+    return hw
+
+
+# ----------------------------------------------------------- product keys
+
+KEY_CHARS = "BCDFGHJKMPQRTVWXY2346789"
+# Last five characters of Microsoft's published default/volume-client keys.
+# Every machine of that edition shows the same one, so they identify nothing.
+GENERIC = {"3V66T", "8HVX7", "WXCHW", "6F4BT", "8HV2C", "7CFBY",
+           "T83GX", "2YT43", "H8Q99", "VCFB2"}
+
+
+def decode_product_key(blob):
+    """Decode a DigitalProductId registry value; '' if it holds no key."""
+    if not blob or len(blob) < 67:
+        return ""
+    raw = bytearray(blob[52:67])
+    win8 = bool(raw[14] & 0x08)
+    raw[14] &= 0xF7
+    if not any(raw):
+        return ""
+    chars, last = "", 0
+    for _ in range(25):
+        cur = 0
+        for j in range(14, -1, -1):
+            cur = cur * 256 + raw[j]
+            raw[j], cur = divmod(cur, 24)
+        chars = KEY_CHARS[cur] + chars
+        last = cur
+    if win8:  # Windows 8 and later hide an "N" at a position given by the first digit
+        chars = chars[1:last + 1] + "N" + chars[last + 1:]
+    return "-".join(chars[i:i + 5] for i in range(0, 25, 5))
+
+
+def firmware_key(path="/sys/firmware/acpi/tables/MSDM"):
+    """OEM key that the PC maker stored in firmware (ACPI MSDM table)."""
+    try:
+        with open(path, "rb") as f:
+            m = re.search(rb"[A-Z0-9]{5}(?:-[A-Z0-9]{5}){4}", f.read())
+        return m.group().decode() if m else ""
+    except OSError:
+        return ""
+
+
+def rank_keys(found):
+    """De-duplicate [(source, key)]; useful keys first, generic ones last."""
+    out, seen = [], set()
+    for source, key in found:
+        key = (key or "").upper().strip()
+        if re.fullmatch(r"[A-Z0-9]{5}(-[A-Z0-9]{5}){4}", key) and key not in seen:
+            seen.add(key)
+            out.append({"key": key, "source": source, "generic": key[-5:] in GENERIC})
+    return sorted(out, key=lambda k: k["generic"])
+
+
+# --------------------------------------------------------------- registry
+
+
+class Hive:
+    """Thin read-only wrapper over hivex."""
+
+    def __init__(self, path):
+        if hivex is None:
+            raise RuntimeError("python3-hivex is not installed")
+        self.h = hivex.Hivex(path)
+
+    def node(self, path):
+        n = self.h.root()
+        for part in path.split("\\"):
+            n = self.h.node_get_child(n, part)
+            if not n:
+                return None
+        return n
+
+    def children(self, path):
+        n = self.node(path)
+        return [(self.h.node_name(c), c) for c in self.h.node_children(n)] if n else []
+
+    def values(self, node):
+        """{lowercase name: python value}"""
+        if isinstance(node, str):
+            node = self.node(node)
+        out = {}
+        for v in self.h.node_values(node) if node else []:
+            t, data = self.h.value_value(v)
+            if t in (1, 2):
+                data = data.decode("utf-16-le", "replace").split("\0")[0].strip()
+            elif t in (4, 11):
+                data = int.from_bytes(data, "little")
+            out[self.h.value_key(v).lower()] = data
+        return out
+
+
+def ci_path(root, *parts):
+    """Case-insensitive path lookup, since NTFS preserves arbitrary case."""
+    cur = root
+    for part in parts:
+        try:
+            hit = next((e for e in os.listdir(cur) if e.lower() == part.lower()), None)
+        except OSError:
+            return ""
+        if hit is None:
+            return ""
+        cur = os.path.join(cur, hit)
+    return cur
+
+
+def hive_path(root, name):
+    return ci_path(root, "Windows", "System32", "config", name)
+
+
+UNINSTALL = r"Microsoft\Windows\CurrentVersion\Uninstall"
+
+
+def read_software(hive, path):
+    out = []
+    for _, node in hive.children(path):
+        v = hive.values(node)
+        name = v.get("displayname")
+        # Same filtering that Windows' own "Installed apps" list applies
+        if not isinstance(name, str) or not name or v.get("systemcomponent") == 1 \
+                or v.get("parentkeyname"):
+            continue
+        d = str(v.get("installdate") or "")
+        ok = re.fullmatch(r"(19|20)\d\d(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])", d)
+        out.append({"name": clean(name), "version": clean(v.get("displayversion")),
+                    "publisher": clean(v.get("publisher")),
+                    "date": f"{d[:4]}-{d[4:6]}-{d[6:]}" if ok else ""})
+    return [s for s in out if s["name"]]
+
+
+def text(v):
+    return v if isinstance(v, str) else ""
+
+
+def read_windows(root):
+    """Read hostname, OS details, keys and software from a mounted Windows volume."""
+    soft, system = Hive(hive_path(root, "SOFTWARE")), Hive(hive_path(root, "SYSTEM"))
+    cur = system.values("Select").get("current", 1)
+    cs = f"ControlSet{cur:03d}"
+    tcp = system.values(cs + r"\Services\Tcpip\Parameters")
+    host = text(tcp.get("nv hostname")) or text(tcp.get("hostname")) or \
+        text(system.values(cs + r"\Control\ComputerName\ComputerName").get("computername"))
+    arch = text(system.values(cs + r"\Control\Session Manager\Environment")
+                .get("processor_architecture"))
+
+    nt = soft.values(r"Microsoft\Windows NT\CurrentVersion")
+    build = num(nt.get("currentbuild") or nt.get("currentbuildnumber"))
+    product = text(nt.get("productname")) or "Windows"
+    if build >= 22000 and product.startswith("Windows 10"):
+        product = product.replace("Windows 10", "Windows 11", 1)  # Microsoft never updated it
+    if not product.startswith("Microsoft"):
+        product = "Microsoft " + product
+    major = nt.get("currentmajorversionnumber")
+    ver = f"{major}.{nt.get('currentminorversionnumber', 0)}" if major \
+        else text(nt.get("currentversion"))
+    installed = nt.get("installdate")
+    spp = soft.values(r"Microsoft\Windows NT\CurrentVersion\SoftwareProtectionPlatform")
+
+    dpid = nt.get("digitalproductid")
+    installed_key = decode_product_key(dpid if isinstance(dpid, bytes) else b"")
+    keys = rank_keys([
+        ("installed (registry)", installed_key),
+        ("PC firmware (OEM)", firmware_key()),
+        ("registry backup", text(spp.get("backupproductkeydefault")))])
+
+    apps = read_software(soft, UNINSTALL) + \
+        read_software(soft, "WOW6432Node\\" + UNINSTALL)
+    users = ci_path(root, "Users")
+    for u in sorted(os.listdir(users)) if users else []:
+        p = ci_path(users, u, "NTUSER.DAT")
+        if p and not os.path.islink(os.path.join(users, u)):
+            try:
+                apps += read_software(Hive(p), "Software\\" + UNINSTALL)
+            except (RuntimeError, OSError) as e:
+                warn(f"Could not read per-user software for {u}: {e}")
+    uniq = {(a["name"].lower(), a["version"].lower(), a["publisher"].lower()): a for a in apps}
+
+    return {
+        "hostname": host, "product": product, "edition": text(nt.get("editionid")),
+        "release": text(nt.get("displayversion")) or text(nt.get("releaseid"))
+        or text(nt.get("csdversion")),
+        "build": f"{ver}.{build}" + (f".{nt['ubr']}" if nt.get("ubr") else ""),
+        "arch": {"AMD64": "64-bit", "ARM64": "ARM 64-bit", "x86": "32-bit"}.get(arch, arch),
+        "product_id": text(nt.get("productid")),
+        "owner": text(nt.get("registeredowner")),
+        "company": text(nt.get("registeredorganization")),
+        "installed": datetime.datetime.fromtimestamp(installed, datetime.timezone.utc)
+        .strftime("%Y-%m-%d") if isinstance(installed, int) and installed else "",
+        "keys": keys,
+        "software": sorted(uniq.values(), key=lambda a: a["name"].lower()),
+    }
+
+
+# ---------------------------------------------------------- Windows drives
+
+PARTTYPES = {
+    "e3c9e316-0b5c-4db8-817d-f92df00215ae": "Microsoft reserved",
+    "de94bba4-06d1-4d40-a16a-bfd50179d6ac": "Windows recovery",
+    "c12a7328-f81f-11d2-ba4b-00a0c93ec93b": "EFI system",
+}
+
+
+def mount_ro(dev, where):
+    os.makedirs(where, exist_ok=True)
+    if os.path.ismount(where):
+        return ""
+    run(["blockdev", "--setro", dev])  # the kernel itself now refuses any write
+    err = ""
+    for fs in ("ntfs-3g", "ntfs3"):
+        rc, _, err = run(["mount", "-t", fs, "-o", "ro", dev, where])
+        if rc == 0:
+            return ""
+    return err.strip() or "mount failed"
+
+
+def recovery_ids(dev):
+    """Key IDs of the BitLocker recovery-password protectors, for looking them up."""
+    _, out, _ = run(["cryptsetup", "bitlkDump", dev])
+    ids = []
+    for block in re.split(r"\n(?=\s*\d+:\s*VMK)", out):
+        if "recovery" in block.lower():
+            ids += re.findall(r"GUID:\s*([0-9a-fA-F-]{36})", block)[:1]
+    return ids
+
+
+def unlock_bitlocker(dev):
+    name = "bitlk-" + os.path.basename(dev)
+    mapped = "/dev/mapper/" + name
+    if os.path.exists(mapped):
+        return mapped
+    print(f"\n{dev} is encrypted with BitLocker.")
+    for i in recovery_ids(dev):
+        print(f"  Recovery key ID: {i.upper()}")
+    run(["blockdev", "--setro", dev])
+    while True:
+        key = ask("Recovery key (48 digits) or password, Enter to skip")
+        if not key:
+            return ""
+        digits = re.sub(r"\D", "", key)
+        if len(digits) == 48:
+            key = "-".join(digits[i:i + 6] for i in range(0, 48, 6))
+        rc, _, err = run(["cryptsetup", "open", "--type", "bitlk", "--readonly", dev, name],
+                         stdin=key + "\n")
+        if rc == 0:
+            run(["udevadm", "settle"])
+            return mapped
+        warn(f"Could not unlock: {err.strip()}")
+
+
+def describe_volume(root):
+    if hive_path(root, "SOFTWARE") and hive_path(root, "SYSTEM"):
+        return "Windows OS"
+    if ci_path(root, "bootmgr") or ci_path(root, "Boot", "BCD"):
+        return "Windows boot (System Reserved)"
+    if ci_path(root, "Recovery", "WindowsRE"):
+        return "Windows recovery"
+    return "Data (NTFS)"
+
+
+def find_windows():
+    """Return (all Windows-related partitions, those holding a Windows OS)."""
+    skip, parts, systems = boot_disk(), [], []
+    for disk in lsblk():
+        if disk["name"] == skip or disk["type"] not in ("disk", "raid0", "raid1", "raid5"):
+            continue
+        for p in flatten([disk]):
+            fs = p.get("fstype") or ""
+            role = PARTTYPES.get((p.get("parttype") or "").lower(), "")
+            if p["type"] == "crypt" or not (role or fs in ("ntfs", "BitLocker", "ReFS")):
+                continue
+            rec = {"dev": p["name"], "disk": disk["name"], "fs": fs or "-",
+                   "mib": int(p["size"] or 0) // 1024 ** 2, "label": p.get("label") or "",
+                   "role": role}
+            parts.append(rec)
+            dev = p["name"]
+            if fs == "BitLocker":
+                rec["role"] = "BitLocker (locked)"
+                dev = unlock_bitlocker(dev)
+                if not dev:
+                    continue
+            elif fs != "ntfs":
+                continue
+            where = os.path.join(MNT, os.path.basename(p["name"]))
+            err = mount_ro(dev, where)
+            if err:
+                rec["role"] = (rec["role"] or "NTFS") + " - could not be mounted"
+                warn(f"{dev}: {err}")
+                continue
+            kind = describe_volume(where)
+            rec["role"] = kind if kind == "Windows OS" or not role else role
+            if fs == "BitLocker":
+                rec["role"] += " (BitLocker)"
+            if kind == "Windows OS":
+                st = os.statvfs(where)
+                rec["free_mib"] = st.f_bavail * st.f_frsize // 1024 ** 2
+                rec["mount"] = where
+                systems.append(rec)
+            else:
+                run(["umount", where])
+    return parts, systems
+
+
+# ------------------------------------------------------------- GLPI client
+
+
+class GlpiError(Exception):
+    def __init__(self, code, message="", status=0):
+        super().__init__(f"{code}: {message}" if message else code)
+        self.code, self.status = code, status
+
+
+HINTS = {
+    "ERROR_LOGIN_WITH_CREDENTIALS_DISABLED":
+        "In GLPI: Setup > General > API, turn on \"Enable login with credentials\".",
+    "ERROR_NOT_ALLOWED_IP":
+        "In GLPI: Setup > General > API, add an API client whose IPv4 range covers this PC.",
+    "ERROR_GLPI_LOGIN": "GLPI rejected that user name or password.",
+}
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *a, **k):
+        return None  # never forward credentials to another address
+
+
+class Glpi:
+    def __init__(self, base, ctx=None):
+        self.base, self.token, self.app_token, self.entity = base, "", "", 0
+        handlers = [NoRedirect, urllib.request.ProxyHandler({})]
+        if ctx:
+            handlers.append(urllib.request.HTTPSHandler(context=ctx))
+        self.opener = urllib.request.build_opener(*handlers)
+        self.cache = {}
+
+    def raw(self, method, path, body=None, headers=None, timeout=60):
+        h = {"Content-Type": "application/json", "Accept": "application/json",
+             **(headers or {})}
+        if self.token:
+            h["Session-Token"] = self.token
+        if self.app_token:
+            h["App-Token"] = self.app_token
+        req = urllib.request.Request(f"{self.base}/{path}", method=method, headers=h,
+                                     data=None if body is None else json.dumps(body).encode())
+        try:
+            r = self.opener.open(req, timeout=timeout)
+        except urllib.error.HTTPError as e:
+            r = e
+        with r:
+            data = r.read().decode("utf-8-sig", "replace")
+            try:
+                data = json.loads(data)
+            except ValueError:
+                data = None
+            return r.status, data, r.headers
+
+    def call(self, method, path, body=None, headers=None):
+        try:
+            status, data, _ = self.raw(method, path, body, headers)
+        except OSError as e:
+            raise GlpiError("CONNECTION", str(getattr(e, "reason", e))) from e
+        if status >= 400:
+            if isinstance(data, list) and data and isinstance(data[0], str):
+                msg = data[1] if len(data) > 1 else ""
+                raise GlpiError(data[0], msg if isinstance(msg, str) else json.dumps(msg), status)
+            raise GlpiError(f"HTTP_{status}", "", status)
+        if data is None:
+            raise GlpiError("BAD_REPLY", "the server did not return JSON", status)
+        return data
+
+    def login(self, user, password):
+        cred = base64.b64encode(f"{user}:{password}".encode()).decode()
+        self.token = self.call("GET", "initSession",
+                               headers={"Authorization": "Basic " + cred})["session_token"]
+
+    def logout(self):
+        try:
+            self.call("GET", "killSession")
+        except GlpiError:
+            pass
+        self.token = ""
+
+    # -- reading
+
+    def listing(self, itemtype, **filters):
+        q = {"range": "0-9999", **{f"searchText[{k}]": v for k, v in filters.items()}}
+        data = self.call("GET", f"{itemtype}?{urllib.parse.urlencode(q)}")
+        return data if isinstance(data, list) else []
+
+    @staticmethod
+    def same(a, b):
+        # GLPI 10 stores & < > as HTML entities
+        return html.unescape(str(a or "")).strip().casefold() == str(b).strip().casefold()
+
+    def find_all(self, itemtype, field, value):
+        """Exact, case-insensitive matches on one text column."""
+        # Search on the longest run that no GLPI version escapes, compare exactly here
+        seg = max(re.split(r"[^\w .,()+/-]|_", value), key=len).strip()
+        if not seg:
+            return []
+        return [r for r in self.listing(itemtype, **{field: seg})
+                if self.same(r.get(field), value)]
+
+    # -- writing
+
+    def add(self, itemtype, /, **fields):
+        return int(self.call("POST", itemtype, {"input": fields})["id"])
+
+    def add_many(self, itemtype, rows, size=50):
+        """Bulk add; returns a list of ids aligned with rows (None where it failed)."""
+        ids, errors = [], []
+        for i in range(0, len(rows), size):
+            chunk = rows[i:i + size]
+            try:
+                res = self.call("POST", itemtype, {"input": chunk})
+                res = res if isinstance(res, list) else [res]
+                # A partial failure is reported as ["ERROR_GLPI_PARTIAL_ADD", [...]]
+                if res and isinstance(res[0], str):
+                    res = next((x for x in res if isinstance(x, list)), [])
+            except GlpiError as e:
+                res = []
+                errors.append(str(e))
+            got = [int(r["id"]) if isinstance(r, dict) and r.get("id") else None for r in res]
+            errors += [html.unescape(str(r.get("message"))) for r in res
+                       if isinstance(r, dict) and not r.get("id") and r.get("message")]
+            ids += (got + [None] * len(chunk))[:len(chunk)]
+        return ids, errors
+
+    def dropdown(self, itemtype, name, **extra):
+        """Id of a dropdown entry, created if it does not exist yet; 0 for blank."""
+        name = clean(name)[:250]
+        if not name:
+            return 0
+        key = (itemtype, name.casefold(), tuple(sorted(extra.items())))
+        if key not in self.cache:
+            hits = [r for r in self.find_all(itemtype, "name", name)
+                    if all(str(r.get(k)) == str(v) for k, v in extra.items())]
+            self.cache[key] = hits[0]["id"] if hits else self.add(itemtype, name=name, **extra)
+        return self.cache[key]
+
+    def device(self, itemtype, designation, **fields):
+        designation = clean(designation)[:250]
+        key = (itemtype, designation.casefold())
+        if key not in self.cache:
+            hits = self.find_all(itemtype, "designation", designation)
+            self.cache[key] = hits[0]["id"] if hits else self.add(
+                itemtype, designation=designation, entities_id=self.entity,
+                is_recursive=1, **fields)
+        return self.cache[key]
+
+
+# ------------------------------------------------------- finding the server
+
+
+def tls_context():
+    return ssl.create_default_context()
+
+
+def pinned_context(host, port):
+    """Offer to trust one specific certificate, identified by its fingerprint."""
+    probe = ssl._create_unverified_context()  # only used to fetch the certificate
+    with socket.create_connection((host, port), 15) as s, \
+            probe.wrap_socket(s, server_hostname=host) as t:
+        der = t.getpeercert(True)
+    fp = hashlib.sha256(der).hexdigest().upper()
+    warn(f"The certificate of {host} is not trusted by this CD (self-signed or internal CA).")
+    print("   SHA-256 fingerprint:")
+    for i in range(0, 64, 32):
+        print("     " + ":".join(fp[j:j + 2] for j in range(i, i + 32, 2)))
+    if ask("   Trust this certificate for this session? Type yes to accept").lower() != "yes":
+        return None
+    ctx = ssl.create_default_context(cadata=ssl.DER_cert_to_PEM_cert(der))
+    ctx.verify_flags &= ~ssl.VERIFY_X509_STRICT
+    ctx.verify_flags |= ssl.VERIFY_X509_PARTIAL_CHAIN
+    ctx.check_hostname = False  # exactly one certificate is accepted
+    return ctx
+
+
+def candidates(address):
+    """Base URLs to try, HTTPS before HTTP."""
+    address = address.strip().rstrip("/")
+    m = re.match(r"(https?)://(.*)", address, re.I)
+    schemes, rest = ([m.group(1).lower()], m.group(2)) if m else (["https", "http"], address)
+    rest = re.sub(r"/(apirest\.php|api\.php)(/.*)?$", "", rest)
+    host, slash, path = rest.partition("/")
+    if host.count(":") > 1 and not host.startswith("["):
+        host = f"[{host}]"  # bare IPv6 address
+    paths = ["/" + path] if slash and path else ["", "/glpi"]
+    return [(f"{s}://{host}", [p + a for p in paths for a in ("/apirest.php", "/api.php/v1")])
+            for s in schemes]
+
+
+def looks_like_api(status, data):
+    return isinstance(data, list) and bool(data) and str(data[0]).startswith("ERROR")
+
+
+def probe(base, ctx, hops=3):
+    """Base URL if a GLPI API answers there (following redirects), else ''."""
+    g = Glpi(base, ctx)
+    status, data, headers = g.raw("GET", "initSession", timeout=15)
+    loc = headers.get("Location")
+    if status in (301, 302, 307, 308) and loc and hops:
+        loc = urllib.parse.urljoin(base + "/initSession", loc).split("?")[0].rstrip("/")
+        if loc.endswith("/initSession"):
+            return probe(loc[:-len("/initSession")], ctx, hops - 1)
+        return ""
+    return base if looks_like_api(status, data) else ""
+
+
+def locate_server(address):
+    """Return a Glpi client for the address the operator typed, or None."""
+    for root, paths in candidates(address):
+        u = urllib.parse.urlsplit(root)
+        ctx = tls_context() if u.scheme == "https" else None
+        i = 0
+        while i < len(paths):
+            try:
+                base = probe(root + paths[i], ctx)
+            except OSError as e:
+                reason = getattr(e, "reason", e)
+                if isinstance(reason, ssl.SSLCertVerificationError):
+                    try:
+                        pinned = pinned_context(u.hostname, u.port or 443)
+                    except OSError as e2:
+                        warn(str(e2))
+                        pinned = None
+                    if pinned is None:
+                        return None  # do not fall back to plain HTTP after a refusal
+                    if ctx and ctx.check_hostname is False:
+                        warn(f"Still not accepted: {reason}")
+                        return None
+                    ctx = pinned
+                    continue
+                print(f"   {root}: {reason}")
+                break
+            if base:
+                if base.startswith("http://"):
+                    warn(f"{base} is not encrypted: your GLPI password and the "
+                         "Windows key would cross the network in clear text.")
+                    if ask("   Continue anyway? Type yes to accept").lower() != "yes":
+                        return None
+                print(f"   Found the GLPI API at {base}")
+                return Glpi(base, ctx)
+            i += 1
+    warn("No GLPI REST API answered there. Check the address, the network, and that "
+         "Setup > General > API > \"Enable Rest API\" is on.")
+    return None
+
+
+def connect():
+    """Prompt until logged in."""
+    while True:
+        address = ask("\nGLPI server IP or DNS name")
+        g = locate_server(address) if address else None
+        while g:
+            user = ask("GLPI user name")
+            password = getpass.getpass("GLPI password: ")
+            try:
+                try:
+                    g.login(user, password)
+                except GlpiError as e:
+                    if "APP_TOKEN" not in e.code:
+                        raise
+                    print("This GLPI server also requires an application token "
+                          "(Setup > General > API > your API client).")
+                    g.app_token = ask("App-Token")
+                    g.login(user, password)
+                pick_entity(g)
+                return g
+            except GlpiError as e:
+                warn(f"Login failed: {HINTS.get(e.code) or e}")
+                g.app_token = ""
+                if g.token:
+                    g.logout()
+                if choose("What next?", ["Try the login again", "Use another server"]):
+                    break
+
+
+def pick_entity(g):
+    ents = g.call("GET", "getMyEntities?is_recursive=true").get("myentities", [])
+    ents = list(ents.values()) if isinstance(ents, dict) else ents
+    if not ents:
+        raise GlpiError("NO_ENTITY", "this account has no access to any entity")
+    i = 0
+    if len(ents) > 1:
+        i = choose("Add the computer to which entity?",
+                   [html.unescape(str(e.get("name"))) for e in ents])
+    g.entity = int(ents[i]["id"])
+    g.call("POST", "changeActiveEntities", {"entities_id": g.entity, "is_recursive": False})
+
+
+# ---------------------------------------------------------- sending to GLPI
+
+
+def existing_computer(g, hw):
+    """Look for this PC by serial or UUID in every entity the account can see."""
+    g.call("POST", "changeActiveEntities", {"entities_id": "all"})
+    try:
+        for field in ("serial", "uuid"):
+            hits = g.find_all("Computer", field, hw[field]) if hw[field] else []
+            if hits:
+                return hits[0]
+        return None
+    finally:
+        g.call("POST", "changeActiveEntities", {"entities_id": g.entity, "is_recursive": False})
+
+
+def push(g, name, hw, win, key, parts):
+    """Create the computer and everything attached to it; returns (id, problems)."""
+    problems, ent = [], g.entity
+
+    def step(label, fn):
+        """One failing component must not lose the rest of the inventory."""
+        print(f"   {label} ...", flush=True)
+        try:
+            fn()
+        except GlpiError as e:
+            if e.code in ("CONNECTION", "ERROR_SESSION_TOKEN_INVALID"):
+                raise
+            problems.append(f"{label}: {e}")
+
+    def optional(fn, *a, **k):
+        """Dropdowns are nice to have: 0 (blank) if the account may not create them."""
+        try:
+            return fn(*a, **k)
+        except GlpiError as e:
+            if e.code == "CONNECTION":
+                raise
+            problems.append(f"{a[0]} \"{a[1]}\": {e}")
+            return 0
+
+    maker = lambda n: optional(g.dropdown, "Manufacturer", n)  # noqa: E731
+    kind = "Laptop" if hw["chassis"] in LAPTOP else hw["chassis"]
+    cid = g.add("Computer", name=name, entities_id=ent, serial=hw["serial"], uuid=hw["uuid"],
+                otherserial=hw["asset_tag"], manufacturers_id=maker(hw["manufacturer"]),
+                computermodels_id=optional(g.dropdown, "ComputerModel", hw["model"]),
+                computertypes_id=optional(g.dropdown, "ComputerType", kind),
+                comment="Inventoried offline with the win2glpi boot CD on "
+                        + datetime.date.today().isoformat())
+    print(f"   Computer created with id {cid}")
+    link = {"items_id": cid, "itemtype": "Computer", "entities_id": ent}
+
+    def attach(kind_, designation, dev_fields, item_fields):
+        dev = g.device("Device" + kind_, designation, **dev_fields)
+        g.add("Item_Device" + kind_, **link, **{f"device{kind_.lower()}s_id"
+              if kind_ != "Memory" else "devicememories_id": dev}, **item_fields)
+
+    if win:
+        def operating_system():
+            kernel = optional(g.dropdown, "OperatingSystemKernel", "MSWin32")
+            f = dict(
+                operatingsystems_id=g.dropdown("OperatingSystem", win["product"]),
+                operatingsystemversions_id=optional(
+                    g.dropdown, "OperatingSystemVersion", win["release"]),
+                operatingsystemarchitectures_id=optional(
+                    g.dropdown, "OperatingSystemArchitecture", win["arch"]),
+                operatingsystemeditions_id=optional(
+                    g.dropdown, "OperatingSystemEdition", win["edition"]),
+                operatingsystemkernelversions_id=optional(
+                    g.dropdown, "OperatingSystemKernelVersion", win["build"],
+                    operatingsystemkernels_id=kernel),
+                license_number=key, licenseid=win["product_id"],
+                owner=win["owner"], company=win["company"])
+            if win["installed"]:
+                f["install_date"] = win["installed"]
+            g.add("Item_OperatingSystem", **link, **f)
+        step("Windows and product key", operating_system)
+
+    for c in hw["cpus"]:
+        step("Processor", lambda c=c: attach(
+            "Processor", c["name"] or "Unknown CPU",
+            dict(manufacturers_id=maker(c["vendor"]), frequence=c["mhz"],
+                 frequency_default=c["mhz"], nbcores_default=c["cores"],
+                 nbthreads_default=c["threads"]),
+            dict(frequency=c["cur_mhz"] or c["mhz"], nbcores=c["cores"],
+                 nbthreads=c["threads"])))
+    for m in hw["memory"]:
+        title = " ".join(filter(None, [m["part"], m["type"], m["form"],
+                                       f"{m['mhz']} MT/s" if m["mhz"] else ""])) or "Memory"
+        step("Memory", lambda m=m, title=title: attach(
+            "Memory", title,
+            dict(manufacturers_id=maker(m["vendor"]), frequence=m["mhz"], size_default=m["mib"],
+                 devicememorytypes_id=optional(g.dropdown, "DeviceMemoryType", m["type"])),
+            dict(size=m["mib"], serial=m["serial"], busID=m["slot"])))
+    for d in hw["disks"]:
+        step("Drive", lambda d=d: attach(
+            "HardDrive", d["model"],
+            dict(capacity_default=d["mib"], comment=d["kind"],
+                 interfacetypes_id=optional(g.dropdown, "InterfaceType", d["bus"])),
+            dict(capacity=d["mib"], serial=d["serial"])))
+    if hw["board"]["model"]:
+        step("Motherboard", lambda: attach(
+            "Motherboard", hw["board"]["model"],
+            dict(manufacturers_id=maker(hw["board"]["vendor"])),
+            dict(serial=hw["board"]["serial"])))
+    if hw["bios"]["version"]:
+        b, date = hw["bios"], re.fullmatch(r"(\d\d)/(\d\d)/(\d{4})", hw["bios"]["date"])
+        step("Firmware", lambda: attach(
+            "Firmware", f"{b['vendor']} BIOS {b['version']}".strip(),
+            dict(manufacturers_id=maker(b["vendor"]), version=b["version"],
+                 **({"date": f"{date[3]}-{date[1]}-{date[2]}"} if date else {})), {}))
+    for group, cls in (("gpus", "GraphicCard"), ("sound", "SoundCard"),
+                       ("netcards", "NetworkCard"), ("controllers", "Control")):
+        for p in hw[group]:
+            step(p["class"] or cls, lambda p=p, cls=cls: attach(
+                cls, p["name"] or "Unknown device", dict(manufacturers_id=maker(p["vendor"])),
+                dict(busID=p["bus"], **({"mac": p["mac"]} if p.get("mac") else {}))))
+    for n, p in enumerate(hw["ports"], 1):
+        ips = {str(-i): ip for i, ip in enumerate(p["ips"], 1)}
+        extra = {"_create_children": 1, "NetworkName_name": "",
+                 "NetworkName__ipaddresses": ips} if ips else {}
+        step(f"Network port {p['name']}", lambda n=n, p=p, extra=extra: g.add(
+            "NetworkPort", **link, name=p["name"], mac=p["mac"], logical_number=n,
+            instantiation_type="NetworkPortWifi" if p["wifi"] else "NetworkPortEthernet",
+            **extra))
+    for v in parts:
+        if v["fs"] in ("ntfs", "BitLocker", "ReFS"):
+            step(f"Volume {v['dev']}", lambda v=v: g.add(
+                "Item_Disk", **link, name=v["label"] or v["role"], device=v["dev"],
+                mountpoint="C:" if v.get("mount") else "", totalsize=v["mib"],
+                freesize=v.get("free_mib", 0),
+                filesystems_id=optional(g.dropdown, "Filesystem", "NTFS")))
+    if win and win["software"]:
+        step(f"{len(win['software'])} software titles",
+             lambda: push_software(g, link, win["software"], maker, problems))
+    return cid, problems
+
+
+def push_software(g, link, apps, maker, problems):
+    ent, soft = g.entity, {}
+    want = {}
+    for a in apps:
+        want.setdefault((a["name"][:250].casefold(), maker(a["publisher"])), a["name"][:250])
+    missing = []
+    for i, (k, name) in enumerate(want.items(), 1):
+        print(f"\r     matching {i}/{len(want)}", end="", flush=True)
+        hits = g.find_all("Software", "name", name)
+        hit = next((h for h in hits if int(h.get("manufacturers_id") or 0) == k[1]), None) or \
+            next((h for h in hits if not int(h.get("manufacturers_id") or 0)), None)
+        if hit:
+            soft[k] = (int(hit["id"]), False)
+        else:
+            missing.append(k)
+    print()
+    ids, err = g.add_many("Software", [
+        {"name": want[k], "manufacturers_id": k[1], "entities_id": ent, "is_recursive": 1}
+        for k in missing])
+    problems += [f"Software: {e}" for e in sorted(set(err))]
+    soft.update({k: (i, True) for k, i in zip(missing, ids) if i})
+
+    versions, todo, installs = {}, {}, []
+    for a in apps:
+        k = (a["name"][:250].casefold(), maker(a["publisher"]))
+        if k not in soft:
+            continue
+        sid, new = soft[k]
+        if sid not in versions:
+            versions[sid] = {} if new else {
+                html.unescape(str(v.get("name") or "")).casefold(): int(v["id"])
+                for v in g.call("GET", f"Software/{sid}/SoftwareVersion?range=0-9999")}
+        ver = a["version"][:250] or "N/A"
+        vk = (sid, ver.casefold())
+        installs.append((vk, a["date"]))
+        if vk[1] not in versions[sid]:
+            todo.setdefault(vk, {"softwares_id": sid, "name": ver, "entities_id": ent,
+                                 "is_recursive": 1})
+    ids, err = g.add_many("SoftwareVersion", list(todo.values()))
+    problems += [f"Software version: {e}" for e in sorted(set(err))]
+    for (sid, v), i in zip(todo, ids):
+        if i:
+            versions[sid][v] = i
+    rows = {}
+    for (sid, v), date in installs:
+        if v in versions[sid]:
+            rows[versions[sid][v]] = {**link, "softwareversions_id": versions[sid][v],
+                                      **({"date_install": date} if date else {})}
+    ids, err = g.add_many("Item_SoftwareVersion", list(rows.values()))
+    problems += [f"Software install: {e}" for e in sorted(set(err))]
+    print(f"     {sum(1 for i in ids if i)} of {len(apps)} titles linked to the computer")
+
+
+# ------------------------------------------------------------------- main
+
+
+def wait_for_network(seconds=30):
+    print("Waiting for a DHCP address ", end="", flush=True)
+    for _ in range(seconds):
+        ports = network_ports()
+        if any(":" not in ip for p in ports for ip in p["ips"]):
+            break
+        print(".", end="", flush=True)
+        time.sleep(1)
+    print()
+    for p in network_ports():
+        print(f"  {p['name']:<12} {p['mac']}  {', '.join(p['ips']) or 'no address'}")
+
+
+def show_hardware(hw):
+    ram = sum(m["mib"] for m in hw["memory"])
+    print(f"  {hw['manufacturer']} {hw['model']}  serial {hw['serial'] or '(none)'}")
+    for c in hw["cpus"]:
+        print(f"  CPU   {c['name']} ({c['cores']} cores, {c['threads']} threads)")
+    print(f"  RAM   {ram / 1024:.0f} GiB in {len(hw['memory'])} module(s)")
+    for d in hw["disks"]:
+        print(f"  Disk  {d['dev']}  {d['model']}  {d['mib'] / 1024:.0f} GiB {d['kind']}")
+    for p in hw["gpus"]:
+        print(f"  GPU   {p['vendor']} {p['name']}")
+
+
+def pick_key(win):
+    keys = win["keys"]
+    if not keys:
+        warn("No product key is stored on this PC. That is normal for volume (MAK/KMS) "
+             "licences and digital licences.")
+        return ask("Type a key to record, or Enter to leave it blank").upper()
+    labels = [f"{k['key']}  - {k['source']}"
+              + ("  (generic default key, not unique to this PC)" if k["generic"] else "")
+              for k in keys]
+    if len(keys) == 1 and not keys[0]["generic"]:
+        print("  Key       " + labels[0])
+        return keys[0]["key"]
+    i = choose("Product key to record in GLPI:", labels + ["Leave it blank"])
+    return keys[i]["key"] if i < len(keys) else ""
+
+
+def main():
+    if os.geteuid():
+        sys.exit("win2glpi must run as root")
+    print("\033[2J\033[H\033[1mWindows to GLPI inventory CD\033[0m")
+    heading("Network")
+    wait_for_network()
+
+    heading("Hardware")
+    hw = collect_hardware()
+    show_hardware(hw)
+
+    heading("Windows drives")
+    parts, systems = find_windows()
+    for p in parts:
+        print(f"  {p['dev']:<16} {p['mib'] / 1024:>8.1f} GiB  {p['fs']:<10} {p['role']}"
+              + (f"  \"{p['label']}\"" if p["label"] else ""))
+    win, key = None, ""
+    if systems:
+        i = choose("More than one Windows installation was found. Use which?",
+                   [f"{s['dev']} {s['label']}" for s in systems]) if len(systems) > 1 else 0
+        for s in systems:
+            if s is not systems[i]:
+                run(["umount", s.pop("mount")])
+        root = systems[i]["mount"]
+        if os.path.islink(OS_LINK) or not os.path.exists(OS_LINK):
+            run(["ln", "-sfn", root, OS_LINK])
+        print(f"  Windows is mounted read-only at {OS_LINK}")
+        try:
+            win = read_windows(root)
+        except (RuntimeError, OSError) as e:
+            warn(f"Could not read the Windows registry: {e}")
+    else:
+        warn("No readable Windows installation was found. If this PC uses Intel RST/RAID, "
+             "its drives may be hidden from Linux.")
+    if win:
+        heading("Windows")
+        print(f"  Hostname  {win['hostname']}\n  Version   {win['product']} "
+              f"{win['release']} ({win['build']}, {win['arch']})\n"
+              f"  Software  {len(win['software'])} titles")
+        key = pick_key(win)
+    name = (win or {}).get("hostname") or ask("Computer name to use in GLPI", hw["serial"])
+
+    fd = os.open(REPORT, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump({"name": name, "hardware": hw, "windows": win, "partitions": parts}, f, indent=1)
+
+    while True:
+        heading("GLPI")
+        g = connect()
+        try:
+            old = existing_computer(g, hw)
+            if old:
+                warn(f"GLPI already has this PC: \"{html.unescape(str(old.get('name')))}\" "
+                     f"(id {old['id']}).")
+                if choose("What now?", ["Stop, change nothing", "Add a second record anyway"]) == 0:
+                    return
+            print(f"\nReady to add \"{name}\" to {g.base}")
+            if ask("Continue? (y/n)", "y").lower() != "y":
+                return
+            hw["ports"] = network_ports()  # slower cards may have an address by now
+            cid, problems = push(g, name, hw, win, key, parts)
+            heading("Done")
+            root = re.sub(r"/(apirest\.php|api\.php/v1)$", "", g.base)
+            print(f"  {root}/front/computer.form.php?id={cid}")
+            if problems:
+                warn(f"{len(problems)} item(s) could not be added:")
+                for p in problems[:15]:
+                    print(f"    - {p}")
+            return
+        except GlpiError as e:
+            warn(f"GLPI error: {HINTS.get(e.code) or e}")
+            print("If the computer was already created, delete it in GLPI before retrying.")
+            if choose("What next?", ["Log in and try again", "Give up"]):
+                return
+        finally:
+            g.logout()
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (KeyboardInterrupt, EOFError):
+        print("\nCancelled.")

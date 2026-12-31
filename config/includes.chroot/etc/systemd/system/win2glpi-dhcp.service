@@ -1,0 +1,13 @@
+[Unit]
+Description=DHCP client on all network interfaces
+After=systemd-udevd.service
+Wants=network.target
+Before=network.target
+
+[Service]
+ExecStart=/usr/sbin/dhcpcd --nobackground --quiet
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

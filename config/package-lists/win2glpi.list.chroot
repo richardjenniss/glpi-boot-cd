@@ -1,0 +1,49 @@
+# Requested. linux-image-amd64 is installed by live-build itself; both kernel
+# packages come from trixie-backports through config/archives/backports.pref.chroot
+linux-headers-amd64
+cifs-utils
+smbclient
+chntpw
+qemu-utils
+
+# Reading Windows volumes and registry hives
+ntfs-3g
+cryptsetup-bin
+python3-hivex
+libhivex-bin
+
+# Hardware inventory
+dmidecode
+pciutils
+usbutils
+lshw
+util-linux
+python3
+
+# Network device scanner. pysnmp itself is in includes.chroot, because the version in
+# Debian 13 is too old for its Python
+python3-cryptography
+
+# Network
+dhcpcd-base
+iproute2
+iputils-ping
+ca-certificates
+curl
+
+# Firmware for wired network cards
+firmware-realtek
+firmware-intel-misc
+firmware-bnx2
+firmware-bnx2x
+firmware-misc-nonfree
+
+# Live system basics (recommended packages are switched off)
+systemd-sysv
+dbus
+user-setup
+sudo
+kbd
+console-setup
+less
+nano
