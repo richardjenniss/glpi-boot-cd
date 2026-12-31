@@ -1,0 +1,36 @@
+#!/bin/sh
+# Final setup inside the live system. Any failure here stops the build.
+set -e
+
+chmod 755 /usr/local/sbin/win2glpi /usr/local/sbin/snmp2glpi \
+    /usr/local/sbin/panel2glpi /usr/local/sbin/win2glpi-console
+update-ca-certificates
+
+# dhcpcd is the only DHCP client; the program owns the first console
+systemctl mask networking.service ifup@.service getty@tty1.service
+systemctl enable win2glpi-dhcp.service win2glpi.service
+
+# Prove that the image holds what was asked for
+for p in linux-image-amd64 linux-headers-amd64; do
+    v=$(dpkg-query -W -f '${Version}' "$p")
+    echo "win2glpi: $p $v"
+    case "$v" in
+        *bpo13*) ;;
+        *) echo "win2glpi: ERROR: $p did not come from trixie-backports" >&2; exit 1 ;;
+    esac
+done
+n=$(find /boot -maxdepth 1 -name 'vmlinuz-*' | wc -l)
+[ "$n" -eq 1 ] || { echo "win2glpi: ERROR: expected one kernel, found $n" >&2; exit 1; }
+for p in cifs-utils smbclient chntpw qemu-utils; do
+    dpkg-query -W -f '${Status}\n' "$p" | grep -q 'ok installed'
+done
+for c in dhcpcd dmidecode lspci lsblk ntfs-3g cryptsetup qemu-img; do
+    command -v "$c" >/dev/null || { echo "win2glpi: ERROR: $c missing" >&2; exit 1; }
+done
+python3 -c 'import hivex; hivex.Hivex; compile(open("/usr/local/sbin/win2glpi").read(), "win2glpi", "exec")'
+# The scanner starts, and SNMPv3 encryption works
+python3 -B /usr/local/sbin/snmp2glpi --help >/dev/null
+# With no input the patch panel program stops at its first question
+python3 -B /usr/local/sbin/panel2glpi </dev/null | grep -q 'rack units'
+python3 -B -c 'import pysnmp.hlapi.v3arch.asyncio, cryptography.hazmat.primitives.ciphers.algorithms'
+test -s /usr/local/share/snmp2glpi/library.json.gz

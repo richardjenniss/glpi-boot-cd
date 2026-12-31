@@ -1,0 +1,20 @@
+#!/bin/sh
+# live-build menus wait for a key press by default; start after 5 seconds instead.
+set -e
+find . -path ./chroot -prune -o -path ./cache -prune -o -type f \
+    \( -name isolinux.cfg -o -name syslinux.cfg \) -print | while read -r f; do
+    sed -i '/^[[:space:]]*timeout[[:space:]]/Id' "$f"
+    echo 'timeout 50' >> "$f"
+done
+find . -path ./chroot -prune -o -path ./cache -prune -o -type f \
+    -path '*/boot/grub/grub.cfg' -print | while read -r f; do
+    sed -i '1i set default=0\nset timeout=5' "$f"
+done
+# Keep the UEFI menu in text mode. In graphics mode, GRUB's built-in driver for virtual
+# graphics cards changes the screen mode behind the firmware's back, which garbles the
+# Linux console in UEFI virtual machines.
+find . -path ./chroot -prune -o -path ./cache -prune -o -type f \
+    -path '*/boot/grub/config.cfg' -print | while read -r f; do
+    sed -i 's/^terminal_output gfxterm/terminal_output console/' "$f"
+    grep -q '^terminal_output console' "$f"
+done

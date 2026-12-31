@@ -1,0 +1,129 @@
+#!/usr/bin/env python3
+"""panel2glpi - add a patch panel template to GLPI.
+
+Asks for the panel's size, port count and port type, then creates a template under
+Assets > Passive devices through GLPI's legacy REST API. Real panels are then made
+from the template in GLPI, and each one gets its own copy of the sockets.
+"""
+import importlib.machinery
+import importlib.util
+import os
+import re
+import sys
+
+# The questions, server search and GLPI client are the network device scanner's
+sys.dont_write_bytecode = True
+_path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "snmp2glpi")
+_loader = importlib.machinery.SourceFileLoader("snmp2glpi", _path)
+glpi = importlib.util.module_from_spec(importlib.util.spec_from_loader("snmp2glpi", _loader))
+_loader.exec_module(glpi)
+GlpiError, ask, choose, heading, warn = \
+    glpi.GlpiError, glpi.ask, glpi.choose, glpi.heading, glpi.warn
+
+PORT_TYPES = ["RJ45 punch down", "RJ45 keystone"]
+SIDES = [(2, "front"), (1, "rear")]  # GLPI's Socket::FRONT and Socket::REAR
+MAX_UNITS, MAX_PORTS = 20, 1000
+
+
+def ask_number(prompt, most, blank=False):
+    """A whole number from 1 to most; None if blank is allowed and nothing was typed."""
+    while True:
+        v = ask(prompt)
+        if not v and blank:
+            return None
+        if re.fullmatch(r"[0-9]{1,9}", v) and 1 <= int(v) <= most:
+            return int(v)
+        warn(f"Type a whole number from 1 to {most}.")
+
+
+def ask_panel():
+    """The panel as typed by the operator; None to finish."""
+    units = ask_number("\nHow many rack units high is the patch panel? (blank to finish)",
+                       MAX_UNITS, blank=True)
+    if units is None:
+        return None
+    ports = ask_number("How many ports does it have?", MAX_PORTS)
+    kind = PORT_TYPES[choose("What type are the ports?",
+                             [t.replace(" ", ", ", 1) for t in PORT_TYPES])]
+    model = f"Patch panel {units}U {ports}-port {kind}"
+    return {"units": units, "ports": ports, "kind": kind, "model": model,
+            "name": glpi.clean(ask("Template name", model))[:250]}
+
+
+def existing_template(g, name):
+    return next((r for r in g.find_all("PassiveDCEquipment", "template_name", name)
+                 if int(r["is_template"]) and not int(r["is_deleted"])), None)
+
+
+def push(g, panel):
+    """Create the template with its sockets; returns (id, problems)."""
+    # Rack units belong to the model in GLPI, so a model by this name must have the same size
+    models = g.find_all("PassiveDCEquipmentModel", "name", panel["model"])
+    model = next((m["id"] for m in models if int(m["required_units"]) == panel["units"]), None) \
+        or g.add("PassiveDCEquipmentModel", name=panel["model"], required_units=panel["units"])
+    kind = g.dropdown("PassiveDCEquipmentType", "Patch panel")
+    tid = g.add("PassiveDCEquipment", is_template=1, template_name=panel["name"],
+                entities_id=g.entity, passivedcequipmentmodels_id=model,
+                passivedcequipmenttypes_id=kind,
+                comment=f"{panel['units']}U patch panel, {panel['ports']} ports, {panel['kind']}")
+    print(f"   Template created with id {tid}")
+    print(f"   {panel['ports']} ports, front and rear ...", flush=True)
+    width = max(2, len(str(panel["ports"])))
+    # A GLPI socket takes one cable, so each port needs one on either side. The type is only a
+    # comment: GLPI's cable form hides sockets with a model until that model is chosen there.
+    rows = [{"name": f"Port {n:0{width}} {label}", "position": n, "wiring_side": side,
+             "comment": f"Socket type: {panel['kind']}",
+             "itemtype": "PassiveDCEquipment", "items_id": tid}
+            for n in range(1, panel["ports"] + 1) for side, label in SIDES]
+    ids, errors = g.add_many("Glpi\\Socket", rows)
+    problems = [f"Socket: {e}" for e in dict.fromkeys(errors)]
+    if None in ids:
+        problems.append(f"Only {len(ids) - ids.count(None)} of {len(ids)} sockets were added. "
+                        "Delete this template in GLPI before you try again.")
+    return tid, problems
+
+
+def one_panel(panel, g):
+    """Log in if needed, confirm and send; returns the GLPI client for the next panel."""
+    g = g or glpi.connect()
+    while old := existing_template(g, panel["name"]):
+        warn(f"GLPI already has a passive device template named \"{panel['name']}\" "
+             f"(id {old['id']}).")
+        name = glpi.clean(ask("Another name for this one (blank to skip it)"))[:250]
+        if not name:
+            return g
+        panel["name"] = name
+    print(f"\n  Template:   {panel['name']}\n  Rack units: {panel['units']}"
+          f"\n  Ports:      {panel['ports']}, {panel['kind']}")
+    if choose("Add this template to GLPI?", ["Yes", "No"]):
+        return g
+    heading("Sending to GLPI")
+    tid, problems = push(g, panel)
+    for p in problems:
+        warn(p)
+    root = re.sub(r"/(apirest\.php|api\.php/v1)$", "", g.base)
+    print(f"\n{'Not complete' if problems else 'Done'}: "
+          f"{root}/front/passivedcequipment.form.php?id={tid}&withtemplate=1")
+    return g
+
+
+def main():
+    g = None
+    try:
+        while panel := ask_panel():
+            try:
+                g = one_panel(panel, g)
+            except GlpiError as e:
+                warn(f"GLPI refused: {glpi.HINTS.get(e.code) or e}")
+                if e.code in ("CONNECTION", "ERROR_SESSION_TOKEN_INVALID"):
+                    g = None  # log in again for the next one
+    finally:
+        if g:
+            g.logout()
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (KeyboardInterrupt, EOFError):
+        print("\nStopped.")
